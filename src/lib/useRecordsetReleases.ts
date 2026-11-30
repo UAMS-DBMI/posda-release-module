@@ -4,6 +4,9 @@ import { extractArray } from "@/lib/apiUtils";
 export type RecordsetRelease = {
   recordset_release_id: number;
   release_number: number | string;
+  /** "draft" for the release a draft is filling (no number yet), "released"
+   *  once published. */
+  release_status: string;
   release_date: string | null;
   file_count: number;
   /** Also returned by the endpoint; used by Bundle's version picker to tell

@@ -31,7 +31,6 @@ export default function AssembleStage() {
   const [createFor, setCreateFor] = useState<{
     id: number;
     name: string;
-    wpLinked: boolean;
   } | null>(null);
   const [manage, setManage] = useState<ManageTarget | null>(null);
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<Key>>(new Set());
@@ -314,7 +313,6 @@ export default function AssembleStage() {
                               setCreateFor({
                                 id: r.recordset_id,
                                 name: r.recordset_name,
-                                wpLinked: r.wp_linked,
                               })
                             }
                           >
@@ -334,7 +332,6 @@ export default function AssembleStage() {
         datasetId={datasetId}
         recordsetId={createFor?.id ?? 0}
         recordsetName={createFor?.name ?? ""}
-        wpLinked={createFor?.wpLinked ?? false}
       />
 
       <ManageFilesModal

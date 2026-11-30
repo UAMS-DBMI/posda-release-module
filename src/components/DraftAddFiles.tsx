@@ -6,6 +6,7 @@ import ActivitySourcePicker, {
 import FilePicker from "@/components/FilePicker";
 import ReleasePicker from "@/components/ReleasePicker";
 import DraftSeriesReconcile from "@/components/DraftSeriesReconcile";
+import DraftAsperaImport from "@/components/DraftAsperaImport";
 import NameConflictPicker from "@/components/NameConflictPicker";
 import { draftFilesKey } from "@/components/DraftFileList";
 import { draftSummaryKey } from "@/components/DraftSummary";
@@ -21,12 +22,13 @@ import {
   type NameConflictChoice,
 } from "@/lib/draftUploads";
 
-type Mode = "activity" | "release" | "upload" | "wordpress";
+type Mode = "activity" | "release" | "upload" | "aspera" | "wordpress";
 
 const BASE_MODES: { key: Mode; label: string }[] = [
   { key: "activity", label: "From Activity" },
   { key: "release", label: "From Release" },
   { key: "upload", label: "Upload" },
+  { key: "aspera", label: "Aspera" },
 ];
 
 // Same Merge / Replace-all split as the activity reconcile.
@@ -162,7 +164,7 @@ type DraftAddFilesProps = {
 };
 
 /** Add files to an open draft from an activity timepoint, a previous release,
- *  a local upload, or the recordset's WordPress download. Each source can
+ *  a local upload, an Aspera package, or the recordset's WordPress download. Each source can
  *  merge into the draft or replace its entire contents. A draft never holds
  *  two different non-DICOM files under one name, so a merge that collides
  *  replaces the draft's file (default) or skips the incoming one. Bulk only --
@@ -357,6 +359,7 @@ export default function DraftAddFiles({
             disabled={upload.isPending}
           />
         )}
+        {mode === "aspera" && <DraftAsperaImport draftId={draftId} wpLinked={wpLinked} />}
         {mode === "wordpress" && (
           <p className="text-sm" style={{ color: "var(--muted)" }}>
             Pull the file attached to this recordset's WordPress download object
