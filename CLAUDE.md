@@ -19,6 +19,10 @@ guidelines. Active feature work, decisions, and checklists live in `notes/`:
 - [notes/LUSCIDA.md](notes/LUSCIDA.md) — a dataset whose recordsets gain files
   while QC is in progress: why Clone breaks active slices, the in-place Sync
   proposal (new files → new slice), walkthrough follow-ups
+- [notes/PACKAGING.md](notes/PACKAGING.md) — packaging (files / single file /
+  zip / tar / Aspera package) as its own axis beside destination; ingesting
+  and distributing archives and Faspex packages; how Posda uses Faspex today
+  (`/nas/faspex`, in-place import, `ImportFromFaspex`), open questions
 
 ## Behavioral Guidelines
 

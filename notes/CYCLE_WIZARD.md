@@ -375,7 +375,9 @@ Each lands and is reviewed before the next.
         readiness view. A dataset with zero recordsets can't leave Setup.
 - [x] **3 — Assemble stage does the work.** *(done 2026-08-04 — see log)* The
       page is a hand-rolled table over the cycle's recordsets. Each row without a
-      draft gets **Create Draft** (`CreateDraftModal`, per-recordset source pick);
+      draft gets **Create Draft** (`CreateDraftModal`: a copy of the recordset's
+      latest release, the default, or empty — every other source is added from
+      Manage);
       each row with one gets **Mark Ready / Reopen** (a `draft_status` action,
       gated on `file_count > 0`) and **Manage** (`ManageFilesModal`), plus an
       expand chevron that reveals `DraftSummary` inline. Draft editing now lives
