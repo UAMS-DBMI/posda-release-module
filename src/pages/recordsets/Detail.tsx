@@ -673,7 +673,6 @@ export default function RecordsetDetail() {
         datasetId={datasetId}
         recordsetId={Number(recordsetId)}
         recordsetName={recordset?.recordset_name ?? ""}
-        wpLinked={Boolean(wpMap)}
         onCreated={() => setDraftsRefreshKey((k) => k + 1)}
       />
 

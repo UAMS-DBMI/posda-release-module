@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import DraftAddFiles from "@/components/DraftAddFiles";
-import DraftFileList from "@/components/DraftFileList";
+import DraftFileList, { draftFilesKey } from "@/components/DraftFileList";
+import { draftSummaryKey } from "@/components/DraftSummary";
 import DraftSeriesRemove from "@/components/DraftSeriesRemove";
 import Modal from "@/components/ui/Modal";
 import { Button } from "@/components/ui/Button";
@@ -9,6 +10,10 @@ import { LoadingState } from "@/components/ui/Spinner";
 import { useToast } from "@/components/Toast";
 import { toastError, toastSuccess } from "@/components/toastHelpers";
 import { extractApiError } from "@/lib/apiUtils";
+import {
+  useDraftImportStatus,
+  type DraftImportJob,
+} from "@/lib/useDraftImportStatus";
 
 export type ManageTab = "add" | "remove" | "details";
 
@@ -45,6 +50,28 @@ function useDraft(draftId: number | null, open: boolean) {
   });
 }
 
+function ImportingBanner({ job }: { job: DraftImportJob | null }) {
+  const started = job?.when_invoked
+    ? new Date(job.when_invoked).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : null;
+  return (
+    <div
+      className="rounded-md p-3 text-sm"
+      style={{ border: "1px solid var(--border-strong)", background: "var(--surface-alt)" }}
+    >
+      <p className="font-medium">
+        Importing an Aspera package
+        {job && ` (job #${job.subprocess_invocation_id}${started ? `, started ${started}` : ""})`}
+        …
+      </p>
+      <p style={{ color: "var(--muted)" }}>The draft can't change until it finishes.</p>
+    </div>
+  );
+}
+
 type ManageFilesModalProps = {
   open: boolean;
   onClose: () => void;
@@ -72,6 +99,22 @@ export default function ManageFilesModal({
   const [tab, setTab] = useState<ManageTab>(initialTab);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const draft = useDraft(draftId, open);
+  const importStatus = useDraftImportStatus(open ? draftId : null);
+  const locked = importStatus.data?.locked ?? false;
+
+  // When an import's lock clears, show what it added.
+  const wasLocked = useRef(false);
+  useEffect(() => {
+    if (wasLocked.current && !locked && draftId != null) {
+      void queryClient.invalidateQueries({ queryKey: draftSummaryKey(draftId) });
+      void queryClient.invalidateQueries({ queryKey: draftFilesKey(draftId) });
+      void queryClient.invalidateQueries({ queryKey: ["dataset-cycle", datasetId ?? ""] });
+      void queryClient.invalidateQueries({ queryKey: ["draft-name-matches", draftId] });
+      void queryClient.invalidateQueries({ queryKey: ["draft-aspera-preview", draftId] });
+      toastSuccess(addToast, "Aspera import finished.");
+    }
+    wasLocked.current = locked;
+  }, [locked, draftId, datasetId, queryClient, addToast]);
 
   // Open on whichever tab the launcher chose.
   useEffect(() => {
@@ -178,7 +221,11 @@ export default function ManageFilesModal({
       </div>
 
       <div className="mt-4">
-        {tab === "add" && draftId != null && draft.data && (
+        {tab !== "details" && locked && (
+          <ImportingBanner job={importStatus.data?.job ?? null} />
+        )}
+
+        {tab === "add" && !locked && draftId != null && draft.data && (
           <DraftAddFiles
             draftId={draftId}
             recordsetId={draft.data.recordset_id}
@@ -187,7 +234,7 @@ export default function ManageFilesModal({
           />
         )}
 
-        {tab === "remove" && draftId != null && (
+        {tab === "remove" && !locked && draftId != null && (
           <div className="space-y-4">
             <DraftFileList draftId={draftId} datasetId={datasetId} />
             <DraftSeriesRemove draftId={draftId} datasetId={datasetId} />
@@ -236,6 +283,7 @@ export default function ManageFilesModal({
                       confirmDiscard ? discard.mutate() : setConfirmDiscard(true)
                     }
                     loading={discard.isPending}
+                    disabled={locked}
                   >
                     {confirmDiscard ? "Confirm discard?" : "Discard Draft"}
                   </Button>
