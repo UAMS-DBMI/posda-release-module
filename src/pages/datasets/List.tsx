@@ -162,9 +162,9 @@ export default function DatasetsList() {
         apiParams.set("dataset_type_id", filters.datasetTypeId);
       }
 
-      apiParams.set("page", String(currentPage));
-      apiParams.set("limit", String(itemsPerPage));
-
+      // Every dataset, not one page: the table pages and sorts in the
+      // browser, so a sort covers the whole list. Expected to stay in the
+      // hundreds.
       const query = apiParams.toString();
       const endpoint = query
         ? `/papi/v1/distribution/datasets?${query}`
@@ -235,10 +235,12 @@ export default function DatasetsList() {
     },
   ];
 
+  // Filters only: a page or page-size change is local, and refetching would
+  // remount the table and drop its sort.
   useEffect(() => {
     void loadDatasets();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchParams]);
+  }, [filterKey]);
 
   return (
     <PageShell size="5xl">

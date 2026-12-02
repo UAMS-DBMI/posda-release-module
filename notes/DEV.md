@@ -13,6 +13,21 @@ behavioral guidelines, and links to the other notes files.
 >
 > **Sequencing (top to bottom):**
 
+### 🔁 UI fixes, branch `ui_fixes` (2026-12-02 → in progress)
+
+- [x] Datasets list: Items per page did nothing. `DynamicTable` called
+      `onPageSizeChange` and then `onPageChange(1)`, and the list's page
+      handler wrote its stale limit back into the URL. Now a table whose
+      caller has a size handler leaves the page reset to that handler.
+- [x] Datasets list: sorting only sorted the current page, because the
+      server pages and always orders by id. Decided: fetch every dataset
+      and page and sort in the browser. 300+ datasets are expected after the
+      ETL, and that is the largest table users see. The recordset search
+      table is no longer linked, so it stays as is. The list now refetches
+      only when the filters change. A page change used to refetch too, which
+      remounted the table and dropped its sort. The page and size stay in
+      the URL.
+
 ### 🔁 QC Sync: stale reviews updated in place (2026-11-17 → in progress)
 
 Goal: a review whose draft gains, changes or loses files is brought up to date

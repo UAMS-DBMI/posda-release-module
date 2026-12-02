@@ -203,8 +203,13 @@ export default function DynamicTable<T extends RowLike>({
   function updateItemsPerPage(nextItemsPerPage: number) {
     setInternalItemsPerPage(nextItemsPerPage);
     setInternalCurrentPage(1);
-    pagination?.onPageSizeChange?.(nextItemsPerPage);
-    pagination?.onPageChange?.(1);
+    // A caller with its own size handler resets its page there. Calling
+    // onPageChange too would overwrite the new size with its stale one.
+    if (pagination?.onPageSizeChange) {
+      pagination.onPageSizeChange(nextItemsPerPage);
+    } else {
+      pagination?.onPageChange?.(1);
+    }
   }
 
   function handleSortClick(key: string) {
