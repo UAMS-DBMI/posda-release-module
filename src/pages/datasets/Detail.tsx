@@ -510,11 +510,14 @@ export default function DatasetDetail() {
                     // itself, so the button stops propagation.
                     key: "dataset_release_id",
                     label: "",
+                    sortable: false,
                     render: (_v, row) => (
-                      <div onClick={(e) => e.stopPropagation()}>
+                      <div
+                        className="flex justify-end"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <LinkButton
                           size="sm"
-                          variant="ghost"
                           href={`/datasets/${datasetId}/releases/${row.dataset_release_id}/cycle`}
                         >
                           Cycle

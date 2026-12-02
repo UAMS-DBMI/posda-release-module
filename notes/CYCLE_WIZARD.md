@@ -1130,6 +1130,9 @@ datasets/:dataset_id/cycle                                <- entry point, redire
   default" without any stage component guessing, and existing menu/dashboard
   links keep working. When the dataset has no release at all, it shows the
   start-a-cycle state as today.
+- Without a stage, the cycle opens on its first unfinished stage. A **live**
+  release opens on Disseminate instead. ETL releases that were already live
+  skip QC, so their Verify never counts as finished.
 - Backend: `GET /datasets/{id}/cycle?release_id=` — optional, defaults to
   latest. Small change; the release half of the payload is already a single
   lookup on `latest_release`.
