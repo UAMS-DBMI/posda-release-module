@@ -27,6 +27,44 @@ behavioral guidelines, and links to the other notes files.
       only when the filters change. A page change used to refetch too, which
       remounted the table and dropped its sort. The page and size stay in
       the URL.
+- [x] Clicking into a dataset still opens its release cycle. It was
+      switched to the details page while cycle pages were slow, and was
+      switched back once the DICOM check and the summaries below were sped
+      up.
+- [x] A live release's cycle opens on Disseminate. ETL releases that were
+      already live have no QC reviews, so the first-unfinished rule sent
+      them to Verify. Live only: other releases still open on their first
+      unfinished stage.
+- [x] Dataset details, Releases table: each row's Cycle button is now solid
+      instead of ghost, so it stands out. Its unlabeled column is no longer
+      sortable, which removes the stray sort arrow in the header. The button
+      is also aligned to the right.
+- [x] Transfer stage: rows expand independently, several at once, like
+      Assemble and Verify. It now uses `expandedKeys` instead of the
+      single-row `expandedKey`.
+- [x] Assemble: expanding a large draft was slow. Its summary ran three
+      queries, and each one walked every file in the draft. On the largest
+      draft (1.08M files), the DICOM-counts query alone took 17 s, and a
+      single-pass version still took 30 s, because each `count(distinct …)`
+      sorted a million UIDs. Now (oneposda, `get_recordset_draft_summary`)
+      one query collapses the files to one row per file type and series,
+      3,696 rows, and computes every count from those. It runs with
+      `set local work_mem = '64MB'` and `enable_sort = off`: Postgres
+      guessed about 70 times too many groups and picked an 8 s sort over a
+      hash that takes about 0.5 s. Measured at 4.6 s; the floor is about 4 s
+      of index lookups for 1M files across 4 tables. The response shape is
+      unchanged. The release summary (`get_recordset_release_summary`) ran
+      the same three queries; both endpoints now share
+      `_file_set_summary`.
+- [x] Every cycle page waited 2.8 s on the `cycle` query's `has_non_dicom`.
+      For an all-DICOM draft it had to look at every file (1.08M) before
+      answering "no". The only consumer was Verify's
+      `has_non_dicom && !has_dicom`. Both are replaced by one
+      `non_dicom_only` flag, computed as `case when <any DICOM> then false
+      else <any non-DICOM> end`, so a DICOM draft answers at its first file:
+      5 ms. ⚠ API change: `open_draft.has_dicom` and `has_non_dicom` are
+      gone from `GET /datasets/{id}/cycle`. The remaining `count(*)`s are
+      index-only, about 0.7 s on 1M files from disk, and are left as is.
 
 ### 🔁 QC Sync: stale reviews updated in place (2026-11-17 → in progress)
 

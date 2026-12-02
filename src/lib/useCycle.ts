@@ -13,11 +13,10 @@ export type CycleOpenDraft = {
   draft_name: string;
   draft_status: string;
   file_count: number;
-  /** Whether the draft has any DICOM series / any non-DICOM files. Lets Verify
-   *  offer the right review kind (a non-DICOM draft's "Add Review" creates a
+  /** No DICOM files and some non-DICOM ones. Lets Verify offer the right
+   *  review kind (a non-DICOM draft's "Add Review" creates a
    *  review_type='non_dicom' review that flows through the same QC UI). */
-  has_dicom: boolean;
-  has_non_dicom: boolean;
+  non_dicom_only: boolean;
   /** The draft's unpublished release -- what the dataset release carries for
    *  this recordset while it is being drafted. */
   recordset_release_id: number | null;
