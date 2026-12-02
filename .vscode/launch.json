@@ -51,14 +51,14 @@
             "name": "Release ETL: prod (dry run)",
             "type": "node-terminal",
             "request": "launch",
-            "command": "python scripts/etl/release_etl.py --input \"${input:etlInput}\" --env prod --dataset ${input:etlDataset}",
+            "command": "python scripts/etl/release_etl.py ${input:etlPhase} --input \"${input:etlInput}\" --env prod ${input:etlSelect}",
             "cwd": "${workspaceFolder}"
         },
         {
             "name": "Release ETL: prod (apply)",
             "type": "node-terminal",
             "request": "launch",
-            "command": "python scripts/etl/release_etl.py --input \"${input:etlInput}\" --env prod --dataset ${input:etlDataset} --apply --confirm-prod",
+            "command": "python scripts/etl/release_etl.py ${input:etlPhase} --input \"${input:etlInput}\" --env prod ${input:etlSelect} --apply --confirm-prod",
             "cwd": "${workspaceFolder}"
         }
     ],
@@ -70,10 +70,16 @@
             "default": ""
         },
         {
-            "id": "etlDataset",
+            "id": "etlPhase",
+            "type": "pickString",
+            "description": "Release ETL phase (status makes no API calls)",
+            "options": ["status", "structure", "drafts", "content", "publish", "transfers", "live"]
+        },
+        {
+            "id": "etlSelect",
             "type": "promptString",
-            "description": "WordPress page id of the dataset",
-            "default": "44417"
+            "description": "Which datasets: --limit N, --all, or --dataset PAGE_ID (blank for status)",
+            "default": "--limit 10"
         }
     ]
 }

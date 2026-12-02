@@ -1,11 +1,47 @@
 """Record live TCIA datasets in the Release Module, as if each had gone
 through a full release cycle at its current WordPress version.
 
-    python scripts/etl/release_etl.py --input ETL_INPUT.csv --env prod --dataset 42113
-    python scripts/etl/release_etl.py --input ETL_INPUT.csv --env prod --dataset 42113 --apply --confirm-prod
+Runs as a pipeline of phases. Each phase is its own command, and a dataset
+only enters a phase once it has finished the one before, so datasets move
+through independently (an Aspera dataset can wait at content while the rest
+go live).
+
+    python scripts/etl/release_etl.py status    --input ETL_INPUT.csv --env prod
+    python scripts/etl/release_etl.py structure --input ETL_INPUT.csv --env prod --all
+    python scripts/etl/release_etl.py structure --input ETL_INPUT.csv --env prod --all --apply --confirm-prod
+
+Phases, in order (the numbers are the original per-dataset steps):
+  structure  1  create the dataset                       POST /distribution/datasets
+             2  create each recordset                    POST /distribution/recordsets
+             3  set each recordset's destination         PUT  /distribution/recordsets/{id}/destinations/{dest}
+             4  link each recordset to its WP download   POST /manager/wp-object-map
+             5  link the dataset to its WP page          POST /manager/wp-object-map
+  drafts     6  create the dataset release (draft)       POST /distribution/datasets/{id}/releases
+             7  an empty draft per recordset whose files
+                don't come from a timepoint              POST /distribution/recordsets/{id}/drafts
+  content    7a draft from the timepoint, file count checked  POST /distribution/recordsets/{id}/drafts
+             7b pull the WP file into its draft          POST /distribution/recordsets/drafts/{id}/files/from-wp
+             7c Aspera package import                    not built yet: these datasets wait here
+  publish    9  publish each draft, QC exempt            POST /distribution/recordsets/drafts/{id}/publish
+            10  mark the dataset release released        PUT  /distribution/datasets/releases/{id}
+  transfers 11  record one done transfer per destination POST /distribution/datasets/releases/{id}/transfers
+            11b the manifest pull: each download's current
+                WP file or manifest becomes its transfer's
+                download file (WordPress is only read)   POST /distribution/transfers/{id}/recordsets/{rr}/download-file/from-wp
+  live      12  mark the dataset release live            PUT  /distribution/datasets/releases/{id}
+
+`status` makes no API calls: it reads the input and the state file and counts
+the datasets at each phase.
+
+Which datasets: --dataset PAGE_ID (repeatable), --limit N (the first N in the
+input that are ready for the phase), or --all. Content can be run one source
+at a time with --source timepoint | wp_file | aspera; a dataset leaves content
+once all of its sources are done. Datasets not ready for the
+phase, or already past it, are skipped and counted.
 
 Dry run by default: only GETs, then prints every call it would make. --apply
-makes them. One or more --dataset (the WP page id) per run.
+makes them; on prod it also needs --confirm-prod. A dry run of a phase only
+covers datasets whose earlier phases were applied.
 
 Reads PAPI_TARGET and PAPI_BEARER_TOKEN from .env.<development|production>.local
 at the repo root. The token must resolve to the `system` user.
@@ -13,22 +49,8 @@ at the repo root. The token must resolve to the `system` user.
 The input CSV (one row per recordset) is built outside this repo; columns:
 page_post_id, page_type, dataset_name, version_number, version_date,
 download_post_id, recordset_name, recordset_type, destination (idc, gc, wp,
-asp, nbia, ctdc or blank), source (timepoint | wp_file | empty),
+asp, nbia, ctdc or blank), source (timepoint | wp_file | aspera | empty),
 activity_id, timepoint_id, expected_files.
-
-Per dataset, in order:
-   1  create the dataset                       POST /distribution/datasets
-   2  create each recordset                    POST /distribution/recordsets
-   3  set each recordset's destination         PUT  /distribution/recordsets/{id}/destinations/{dest}
-   4  link each recordset to its WP download   POST /manager/wp-object-map
-   5  link the dataset to its WP page          POST /manager/wp-object-map
-   6  create the dataset release (draft)       POST /distribution/datasets/{id}/releases
-   7  create each recordset draft              POST /distribution/recordsets/{id}/drafts
-   7b pull a WP file into its draft            POST /distribution/recordsets/drafts/{id}/files/from-wp
-   9  publish each draft, QC exempt            POST /distribution/recordsets/drafts/{id}/publish
-  10  mark the dataset release released        PUT  /distribution/datasets/releases/{id}
-  11  record one done transfer per destination POST /distribution/datasets/releases/{id}/transfers
-  12  mark the dataset release live            PUT  /distribution/datasets/releases/{id}
 
 Step 4 runs before step 5 on purpose: linking a download while its dataset is
 already linked to a WP page makes Posda add the download to that page, a
@@ -39,9 +61,10 @@ Nothing here writes to WordPress. Calls are limited to ALLOWED; anything else
 raises before it is sent.
 
 Resumable: each created id is saved to the state file (--state, default
-<input>.state-<env>.json) as soon as it exists, and a re-run continues from
-there. A dataset with no saved state is refused if Posda already has a
-dataset with its name or a link to its page or downloads.
+release_etl_state-<env>.json beside the input, so a rebuilt input keeps it)
+as soon as it exists, and a re-run continues from there. A dataset with no saved state is refused if Posda already has a
+dataset with its name or a link to its page or downloads. A failure stops
+the run.
 """
 
 import argparse
@@ -49,7 +72,7 @@ import csv
 import json
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import requests
@@ -62,6 +85,9 @@ TRANSFER_NOTES = "Transfer done before the Release Module; recorded by the relea
 PAGE_TYPES = {"Collection": "collection", "Analysis Result": "analysis_result"}
 PAGE_DOWNLOADS = {"collection": "collection_downloads", "analysis_result": "result_downloads"}
 PAGE_DOI = {"collection": "collection_doi", "analysis_result": "result_doi"}
+SOURCES = {"timepoint", "wp_file", "aspera", "empty"}
+
+PHASES = ["structure", "drafts", "content", "publish", "transfers", "live"]
 
 # (method, path regex) the script may call. Everything else is refused.
 ALLOWED = [
@@ -82,6 +108,7 @@ ALLOWED = [
     ("POST", r"/v1/distribution/recordsets/drafts/\d+/publish"),
     ("PUT", r"/v1/distribution/datasets/releases/\d+"),
     ("POST", r"/v1/distribution/datasets/releases/\d+/transfers"),
+    ("POST", r"/v1/distribution/transfers/\d+/recordsets/\d+/download-file/from-wp"),
 ]
 
 
@@ -145,9 +172,12 @@ def load_env(env: str) -> tuple[str, str]:
 
 
 def read_input(path: Path) -> dict[int, list[dict]]:
+    """Datasets in input order, each a list of its recordset rows."""
     by_page = defaultdict(list)
     with open(path, encoding="utf-8-sig", newline="") as f:
         for r in csv.DictReader(f):
+            if r["source"] not in SOURCES:
+                raise EtlError(f"page {r['page_post_id']}: unknown source {r['source']!r}")
             by_page[int(r["page_post_id"])].append(r)
     return by_page
 
@@ -157,12 +187,64 @@ class State:
         self.path = path
         self.data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
+    def get(self, page_id: int) -> dict:
+        """Read-only view; empty for a dataset the state file doesn't know."""
+        return self.data.get(str(page_id), {"recordsets": {}})
+
     def ds(self, page_id: int) -> dict:
         return self.data.setdefault(str(page_id), {"recordsets": {}})
 
     def save(self):
         self.path.write_text(json.dumps(self.data, indent=1, sort_keys=True), encoding="utf-8")
 
+
+# --- Where a dataset is in the pipeline (from the state file alone) ---
+
+def _rs(s: dict, r: dict) -> dict:
+    return s.get("recordsets", {}).get(r["download_post_id"], {})
+
+
+def _content_done(rs: dict, r: dict) -> bool:
+    if r["source"] == "timepoint":
+        return rs.get("files_ok", False)
+    if r["source"] == "wp_file":
+        return rs.get("wp_file_pulled", False)
+    if r["source"] == "aspera":
+        return rs.get("aspera_imported", False)
+    return "draft_id" in rs  # empty
+
+
+def phase_done(phase: str, s: dict, rows: list[dict]) -> bool:
+    if s.get("done"):  # finished before the pipeline existed (the pilot)
+        return True
+    if phase == "structure":
+        return ("dataset_id" in s and s.get("page_linked", False) and all(
+            "recordset_id" in _rs(s, r) and _rs(s, r).get("download_linked")
+            and (not r["destination"] or _rs(s, r).get("destination_set")) for r in rows))
+    if phase == "drafts":
+        return "dataset_release_id" in s and all(
+            r["source"] == "timepoint" or "draft_id" in _rs(s, r) for r in rows)
+    if phase == "content":
+        return all(_content_done(_rs(s, r), r) for r in rows)
+    if phase == "publish":
+        return s.get("released", False) and all("recordset_release_id" in _rs(s, r) for r in rows)
+    if phase == "transfers":
+        dests = {r["destination"] for r in rows if r["destination"]}
+        return dests <= set(s.get("transfers", {})) and s.get("download_files_done", False)
+    if phase == "live":
+        return s.get("live", False)
+    raise ValueError(phase)
+
+
+def current_phase(s: dict, rows: list[dict]) -> str:
+    """The first phase not finished, or 'done'."""
+    for p in PHASES:
+        if not phase_done(p, s, rows):
+            return p
+    return "done"
+
+
+# --- WordPress and Posda checks (GETs only) ---
 
 def lookups(api: Api) -> dict:
     def ids(path, key, val):
@@ -174,8 +256,18 @@ def lookups(api: Api) -> dict:
     }
 
 
+def check_lookups(lk: dict, rows: list[dict]):
+    for r in rows:
+        if r["recordset_type"] not in lk["recordset_type"]:
+            raise EtlError(f"unknown recordset type {r['recordset_type']!r}")
+        if r["destination"] and r["destination"] not in lk["destination"]:
+            raise EtlError(f"unknown destination {r['destination']!r} (is the ctdc migration applied?)")
+    if rows[0]["page_type"] not in lk["dataset_type"]:
+        raise EtlError(f"unknown dataset type {rows[0]['page_type']!r}")
+
+
 def check_wp(api: Api, rows: list[dict]) -> dict:
-    """Read-only checks against WordPress; returns what the later steps need."""
+    """Read-only checks against WordPress; returns what the steps need."""
     first = rows[0]
     wp_type = PAGE_TYPES[first["page_type"]]
     endpoint = "collections" if wp_type == "collection" else "analysis-results"
@@ -199,7 +291,8 @@ def check_wp(api: Api, rows: list[dict]) -> dict:
         downloads[did] = d
     if problems:
         raise EtlError("WordPress check failed: " + "; ".join(problems))
-    return {"wp_type": wp_type, "page": page, "downloads": downloads}
+    doi = (page.get(PAGE_DOI[wp_type]) or "").strip() or None
+    return {"wp_type": wp_type, "page": page, "downloads": downloads, "doi": doi}
 
 
 def check_not_in_posda(api: Api, rows: list[dict], wp: dict):
@@ -220,175 +313,272 @@ def check_not_in_posda(api: Api, rows: list[dict], wp: dict):
             raise EtlError(f"WP download {r['download_post_id']} is already linked (recordset {m['posda_object_id']})")
 
 
-def run_dataset(api: Api, state: State, lk: dict, rows: list[dict]):
-    first = rows[0]
-    page_id = int(first["page_post_id"])
-    print(f"\n== {first['dataset_name']} v{first['version_number']} (WP page {page_id}, {len(rows)} recordsets)")
-    for r in rows:
-        if r["recordset_type"] not in lk["recordset_type"]:
-            raise EtlError(f"unknown recordset type {r['recordset_type']!r}")
-        if r["destination"] and r["destination"] not in lk["destination"]:
-            raise EtlError(f"unknown destination {r['destination']!r} (is the ctdc migration applied?)")
-    if first["page_type"] not in lk["dataset_type"]:
-        raise EtlError(f"unknown dataset type {first['page_type']!r}")
+# --- The phases. Each does only its own steps and skips any already saved. ---
 
-    wp = check_wp(api, rows)
-    s = state.ds(page_id)
-    if s.get("done"):
-        print("   already done (state file)")
-        return
-    if "dataset_id" not in s:
-        check_not_in_posda(api, rows, wp)
-    page = wp["page"]
-    doi = (page.get(PAGE_DOI[wp["wp_type"]]) or "").strip() or None
-    version = int(first["version_number"])
-    released = f"{first['version_date']}T00:00:00"
-    print(f"   checks passed; DOI {doi}, version {version} of {first['version_date']}")
+class Run:
+    """One dataset in one phase: the API, its state and a save helper."""
 
-    def save(key, value, into=s):
+    def __init__(self, api: Api, state: State, lk: dict, rows: list[dict], wp: dict,
+                 source: str | None = None):
+        self.api, self.state, self.lk, self.rows, self.wp = api, state, lk, rows, wp
+        self.source = source  # content: only this source's recordsets
+        self.first = rows[0]
+        self.page_id = int(self.first["page_post_id"])
+        self.s = state.ds(self.page_id)
+        self.version = int(self.first["version_number"])
+        self.released = f"{self.first['version_date']}T00:00:00"
+
+    def save(self, key, value, into=None):
         if value is not None:
-            into[key] = value
-            state.save()
+            (self.s if into is None else into)[key] = value
+            self.state.save()
 
-    # 1
+    def flag(self, key, into=None):
+        """Mark a step done -- only when the call was really made."""
+        self.save(key, True if self.api.apply else None, into)
+
+    def rs(self, r: dict) -> dict:
+        return self.s["recordsets"].setdefault(r["download_post_id"], {})
+
+
+def phase_structure(x: Run):
+    api, s, lk = x.api, x.s, x.lk
     if "dataset_id" not in s:
+        check_not_in_posda(api, x.rows, x.wp)
         res = api.call("POST", "/v1/distribution/datasets", {
-            "dataset_type_id": lk["dataset_type"][first["page_type"]],
-            "dataset_name": first["dataset_name"],
-            "dataset_doi": doi,
+            "dataset_type_id": lk["dataset_type"][x.first["page_type"]],
+            "dataset_name": x.first["dataset_name"],
+            "dataset_doi": x.wp["doi"],
         })
-        save("dataset_id", res and res["data"]["dataset_id"])
+        x.save("dataset_id", res and res["data"]["dataset_id"])
     dataset_id = s.get("dataset_id", 0)
 
-    for r in rows:
+    for r in x.rows:
         did = r["download_post_id"]
-        rs = s["recordsets"].setdefault(did, {})
-        # 2
+        rs = x.rs(r)
         if "recordset_id" not in rs:
             res = api.call("POST", "/v1/distribution/recordsets", {
                 "dataset_id": dataset_id,
                 "recordset_type_id": lk["recordset_type"][r["recordset_type"]],
                 "recordset_name": r["recordset_name"],
             })
-            save("recordset_id", res and res["data"]["recordset_id"], rs)
+            x.save("recordset_id", res and res["data"]["recordset_id"], rs)
         rid = rs.get("recordset_id", 0)
-        # 3
         if r["destination"] and not rs.get("destination_set"):
             api.call("PUT", f"/v1/distribution/recordsets/{rid}/destinations/{lk['destination'][r['destination']]}",
                      {"default_display": True})
-            save("destination_set", True if api.apply else None, rs)
-        # 4: the dataset must not be linked yet, or Posda writes the WP page.
+            x.flag("destination_set", rs)
+        # The dataset must not be linked yet, or Posda writes the WP page.
         if not rs.get("download_linked"):
             if api.apply and api.get(f"/v1/manager/posda/dataset/{dataset_id}/wp-map", ok404=True) is not None:
                 raise EtlError("dataset is already linked to its WP page; refusing to link a download (WP write)")
-            d = wp["downloads"][int(did)]
+            d = x.wp["downloads"][int(did)]
             api.call("POST", "/v1/manager/wp-object-map", {
                 "posda_object_type": "recordset", "posda_object_id": rid,
                 "wp_object_type": "download", "wp_object_id": int(did),
                 "wp_edit_url": d.get("edit_url"), "wp_view_url": d.get("view_url"),
             })
-            save("download_linked", True if api.apply else None, rs)
+            x.flag("download_linked", rs)
 
-    # 5
     if not s.get("page_linked"):
+        page = x.wp["page"]
         api.call("POST", "/v1/manager/wp-object-map", {
             "posda_object_type": "dataset", "posda_object_id": dataset_id,
-            "wp_object_type": wp["wp_type"], "wp_object_id": page_id,
+            "wp_object_type": x.wp["wp_type"], "wp_object_id": x.page_id,
             "wp_edit_url": page.get("edit_url"), "wp_view_url": page.get("view_url"),
         })
-        save("page_linked", True if api.apply else None)
+        x.flag("page_linked")
 
-    # 6
+
+def _create_draft(x: Run, r: dict, body: dict, timeout: int) -> dict | None:
+    rs = x.rs(r)
+    rid = rs.get("recordset_id", 0)
+    if x.api.apply and x.api.get(f"/v1/distribution/recordsets/{rid}/drafts")["data"]:
+        raise EtlError(f"recordset {rid} already has a draft that the state file doesn't know; check it")
+    res = x.api.call("POST", f"/v1/distribution/recordsets/{rid}/drafts",
+                     {"draft_notes": "Recorded by the release ETL", **body}, timeout=timeout)
+    x.save("draft_id", res and res["data"]["recordset_draft_id"], rs)
+    return res
+
+
+def phase_drafts(x: Run):
+    s = x.s
     if "dataset_release_id" not in s:
-        res = api.call("POST", f"/v1/distribution/datasets/{dataset_id}/releases", {
-            "release_number": version,
-            "release_doi": doi,
-            "release_notes": page.get("version_change_log") or None,
+        res = x.api.call("POST", f"/v1/distribution/datasets/{s.get('dataset_id', 0)}/releases", {
+            "release_number": x.version,
+            "release_doi": x.wp["doi"],
+            "release_notes": x.wp["page"].get("version_change_log") or None,
             "release_status": "draft",
         })
-        save("dataset_release_id", res and res["data"]["dataset_release_id"])
-    release_id = s.get("dataset_release_id", 0)
+        x.save("dataset_release_id", res and res["data"]["dataset_release_id"])
+    # Timepoint drafts are made with their files, in content.
+    for r in x.rows:
+        if r["source"] != "timepoint" and "draft_id" not in x.rs(r):
+            _create_draft(x, r, {}, timeout=120)
 
-    for r in rows:
-        rs = s["recordsets"][r["download_post_id"]]
-        rid = rs.get("recordset_id", 0)
-        # 7
-        if "draft_id" not in rs:
-            if api.apply and api.get(f"/v1/distribution/recordsets/{rid}/drafts")["data"]:
-                raise EtlError(f"recordset {rid} already has a draft that the state file doesn't know; check it")
-            body = {"draft_notes": "Recorded by the release ETL"}
-            if r["source"] == "timepoint":
-                body["activity_timepoint_id"] = int(r["timepoint_id"])
-            res = api.call("POST", f"/v1/distribution/recordsets/{rid}/drafts", body, timeout=1800)
+
+def phase_content(x: Run):
+    for r in x.rows:
+        if x.source and r["source"] != x.source:
+            continue
+        rs = x.rs(r)
+        if r["source"] == "timepoint" and "draft_id" not in rs:
+            # Copies the timepoint's files inside the request.
+            res = _create_draft(x, r, {"activity_timepoint_id": int(r["timepoint_id"])}, timeout=1800)
             if res:
                 got = res["data"]["file_count"]
-                if r["source"] == "timepoint" and got != int(r["expected_files"]):
-                    raise EtlError(f"draft {res['data']['recordset_draft_id']} has {got} files, expected {r['expected_files']}")
-            save("draft_id", res and res["data"]["recordset_draft_id"], rs)
-        draft = rs.get("draft_id", 0)
-        # 7b
-        if r["source"] == "wp_file" and not rs.get("wp_file_pulled"):
-            res = api.call("POST", f"/v1/distribution/recordsets/drafts/{draft}/files/from-wp", timeout=600)
-            save("wp_file_pulled", True if res else None, rs)
-        # 9
+                if got != int(r["expected_files"]):
+                    x.save("files_got", got, rs)
+                    raise EtlError(f"draft {rs['draft_id']} ({r['recordset_name']}) has {got} files, "
+                                   f"expected {r['expected_files']}")
+                x.flag("files_ok", rs)
+        elif r["source"] == "timepoint" and not rs.get("files_ok"):
+            raise EtlError(f"draft {rs['draft_id']} ({r['recordset_name']}) had {rs.get('files_got')} files, "
+                           f"expected {r['expected_files']}; resolve it by hand")
+        elif r["source"] == "wp_file" and not rs.get("wp_file_pulled"):
+            res = x.api.call("POST", f"/v1/distribution/recordsets/drafts/{rs.get('draft_id', 0)}/files/from-wp",
+                             timeout=600)
+            x.save("wp_file_pulled", True if res else None, rs)
+        elif r["source"] == "aspera" and not rs.get("aspera_imported"):
+            print(f"      waiting: {r['recordset_name']} is an Aspera package (import not built yet)")
+
+
+def phase_publish(x: Run):
+    for r in x.rows:
+        rs = x.rs(r)
         if "recordset_release_id" not in rs:
-            res = api.call("POST", f"/v1/distribution/recordsets/drafts/{draft}/publish", {
-                "release_number": version,
-                "release_date": released,
+            res = x.api.call("POST", f"/v1/distribution/recordsets/drafts/{rs.get('draft_id', 0)}/publish", {
+                "release_number": x.version,
+                "release_date": x.released,
                 "qc_exempt_reason": QC_EXEMPT_REASON,
             }, timeout=600)
-            save("recordset_release_id", res and res["data"]["recordset_release_id"], rs)
+            x.save("recordset_release_id", res and res["data"]["recordset_release_id"], rs)
+    if not x.s.get("released"):
+        x.api.call("PUT", f"/v1/distribution/datasets/releases/{x.s.get('dataset_release_id', 0)}",
+                   {"release_status": "released", "release_date": x.released})
+        x.flag("released")
 
-    # 10
-    if not s.get("released"):
-        api.call("PUT", f"/v1/distribution/datasets/releases/{release_id}",
-                 {"release_status": "released", "release_date": released})
-        save("released", True if api.apply else None)
 
-    # 11: one done transfer per destination, never queued.
+def phase_transfers(x: Run):
+    # One done transfer per destination, never queued.
     by_dest = defaultdict(list)
-    for r in rows:
+    for r in x.rows:
         if r["destination"]:
-            by_dest[r["destination"]].append(s["recordsets"][r["download_post_id"]].get("recordset_release_id", 0))
-    transfers = s.setdefault("transfers", {})
+            by_dest[r["destination"]].append(x.rs(r).get("recordset_release_id", 0))
+    transfers = x.s.setdefault("transfers", {})
     for dest, rr_ids in sorted(by_dest.items()):
         if dest in transfers:
             continue
-        res = api.call("POST", f"/v1/distribution/datasets/releases/{release_id}/transfers", {
-            "destination_id": lk["destination"][dest],
-            "transfer_name": f"{first['dataset_name']} v{version} {dest}",
+        res = x.api.call("POST", f"/v1/distribution/datasets/releases/{x.s.get('dataset_release_id', 0)}/transfers", {
+            "destination_id": x.lk["destination"][dest],
+            "transfer_name": f"{x.first['dataset_name']} v{x.version} {dest}",
             "transfer_status": "success",
             "transfer_notes": TRANSFER_NOTES,
             "recordset_release_ids": rr_ids,
         })
-        save(dest, res and res["data"]["dataset_release_transfer_id"], transfers)
+        x.save(dest, res and res["data"]["dataset_release_transfer_id"], transfers)
 
-    # 12
-    if not s.get("live"):
-        api.call("PUT", f"/v1/distribution/datasets/releases/{release_id}", {"release_status": "live"})
-        save("live", True if api.apply else None)
-        save("done", True if api.apply else None)
-    print("   done" if api.apply else "   dry run: nothing written")
+    # The manifest pull: each download's current file (manifest or WP data
+    # file) becomes its transfer's download file. Aspera downloads link a
+    # Faspex package instead, so they have nothing to pull.
+    for r in x.rows:
+        rs = x.rs(r)
+        if not r["destination"] or r["destination"] == "asp" or rs.get("download_file_pulled"):
+            continue
+        tid = transfers.get(r["destination"], 0)
+        rrid = rs.get("recordset_release_id", 0)
+        res = x.api.call(
+            "POST", f"/v1/distribution/transfers/{tid}/recordsets/{rrid}/download-file/from-wp",
+            timeout=600)
+        if res:
+            print(f"      {r['recordset_name']}: {res['data']['file_name']} (file {res['data']['file_id']})")
+        x.flag("download_file_pulled", rs)
+    if x.api.apply and all(
+            x.rs(r).get("download_file_pulled") for r in x.rows
+            if r["destination"] and r["destination"] != "asp"):
+        x.flag("download_files_done")
 
 
-def main() -> int:
-    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("--input", required=True, type=Path, help="ETL input CSV")
-    p.add_argument("--env", required=True, choices=sorted(ENV_FILES))
-    p.add_argument("--dataset", required=True, type=int, action="append", help="WP page id (repeatable)")
-    p.add_argument("--state", type=Path, help="state file (default: next to the input)")
-    p.add_argument("--apply", action="store_true", help="make the calls (default: dry run)")
-    p.add_argument("--confirm-prod", action="store_true", help="required with --apply on prod")
-    a = p.parse_args()
+def phase_live(x: Run):
+    if not x.s.get("live"):
+        x.api.call("PUT", f"/v1/distribution/datasets/releases/{x.s.get('dataset_release_id', 0)}",
+                   {"release_status": "live"})
+        x.flag("live")
+        x.flag("done")
 
+
+PHASE_FUNCS = {
+    "structure": phase_structure,
+    "drafts": phase_drafts,
+    "content": phase_content,
+    "publish": phase_publish,
+    "transfers": phase_transfers,
+    "live": phase_live,
+}
+
+
+# --- Commands ---
+
+def cmd_status(by_page: dict, state: State, verbose: bool) -> int:
+    at = Counter()
+    for page_id, rows in by_page.items():
+        p = current_phase(state.get(page_id), rows)
+        at[p] += 1
+        if verbose:
+            print(f"  {p:10} {page_id:>6} {rows[0]['dataset_name']}")
+    print(f"{state.path.name}: {len(by_page)} datasets in the input")
+    for p in PHASES + ["done"]:
+        print(f"  {p:10} {at[p]:4}" + ("   (next phase to run for these)" if p != "done" and at[p] else ""))
+    return 0
+
+
+def select(a, by_page: dict, state: State, phase: str) -> tuple[list[int], Counter]:
+    """The datasets to run, and why the others were left out."""
+    skipped = Counter()
+    if a.dataset:
+        missing = [d for d in a.dataset if d not in by_page]
+        if missing:
+            raise EtlError(f"not in the input: {missing}")
+        candidates = a.dataset
+    else:
+        candidates = list(by_page)
+    chosen = []
+    for page_id in candidates:
+        rows = by_page[page_id]
+        at = current_phase(state.get(page_id), rows)
+        if at == phase and a.source:
+            s = state.get(page_id)
+            todo = [r for r in rows if r["source"] == a.source and not _content_done(_rs(s, r), r)]
+            if todo:
+                chosen.append(page_id)
+            else:
+                skipped[f"no {a.source} recordsets left"] += 1
+        elif at == phase:
+            chosen.append(page_id)
+        elif at == "done" or PHASES.index(at) > PHASES.index(phase):
+            skipped["already past this phase"] += 1
+        else:
+            skipped[f"still at {at}"] += 1
+    if a.limit is not None:
+        chosen = chosen[:a.limit]
+    return chosen, skipped
+
+
+def cmd_phase(a, phase: str, by_page: dict, state: State) -> int:
     if a.apply and a.env == "prod" and not a.confirm_prod:
         print("--apply on prod needs --confirm-prod")
         return 2
-    by_page = read_input(a.input)
-    missing = [d for d in a.dataset if d not in by_page]
-    if missing:
-        print(f"not in the input: {missing}")
+    if not (a.dataset or a.limit is not None or a.all):
+        print("say which datasets: --dataset PAGE_ID, --limit N or --all")
         return 2
+    if a.source and phase != "content":
+        print("--source only applies to the content phase")
+        return 2
+    chosen, skipped = select(a, by_page, state, phase)
+    print(f"{phase}: {len(chosen)} dataset(s) to run" +
+          (f"; skipped {dict(skipped)}" if skipped else ""))
+    if not chosen:
+        return 0
 
     try:
         target, token = load_env(a.env)
@@ -402,15 +592,62 @@ def main() -> int:
     except (EtlError, requests.RequestException) as e:
         print(f"STOPPED at startup: {e}")
         return 1
-    state = State(a.state or a.input.with_suffix(f".state-{a.env}.json"))
 
-    for page_id in a.dataset:
+    finished = 0
+    for page_id in chosen:
+        rows = by_page[page_id]
+        print(f"\n== {rows[0]['dataset_name']} v{rows[0]['version_number']} (WP page {page_id}, {len(rows)} recordsets)")
         try:
-            run_dataset(api, state, lk, by_page[page_id])
+            check_lookups(lk, rows)
+            wp = check_wp(api, rows)
+            PHASE_FUNCS[phase](Run(api, state, lk, rows, wp, a.source))
         except (EtlError, requests.RequestException) as e:
             print(f"   STOPPED: {e}")
+            print(f"\n{phase}: {finished} finished before the stop")
             return 1
+        if phase_done(phase, state.get(page_id), rows):
+            finished += 1
+            print(f"   {phase} done")
+        elif a.source and api.apply:
+            print(f"   {a.source} done; other content still to come")
+        else:
+            print("   dry run: nothing written" if not api.apply else f"   {phase} not finished (see above)")
+    print(f"\n{phase}: {finished} of {len(chosen)} finished")
     return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("command", choices=["status"] + PHASES)
+    p.add_argument("--input", required=True, type=Path, help="ETL input CSV")
+    p.add_argument("--env", required=True, choices=sorted(ENV_FILES))
+    p.add_argument("--state", type=Path, help="state file (default: next to the input)")
+    sel = p.add_mutually_exclusive_group()
+    sel.add_argument("--dataset", type=int, action="append", help="WP page id (repeatable)")
+    sel.add_argument("--all", action="store_true", help="every dataset ready for the phase")
+    p.add_argument("--limit", type=int, help="at most N datasets (with --all or alone)")
+    p.add_argument("--source", choices=["timepoint", "wp_file", "aspera"],
+                   help="content: only this source (activity timepoints, WordPress files, Aspera packages)")
+    p.add_argument("--apply", action="store_true", help="make the calls (default: dry run)")
+    p.add_argument("--confirm-prod", action="store_true", help="required with --apply on prod")
+    p.add_argument("-v", "--verbose", action="store_true", help="status: list every dataset")
+    a = p.parse_args()
+
+    try:
+        by_page = read_input(a.input)
+    except EtlError as e:
+        print(e)
+        return 2
+    # One state file per environment, beside the input, whatever the input's
+    # date: a rebuilt input carries on from the same state.
+    state = State(a.state or a.input.parent / f"release_etl_state-{a.env}.json")
+    if a.command == "status":
+        return cmd_status(by_page, state, a.verbose)
+    try:
+        return cmd_phase(a, a.command, by_page, state)
+    except EtlError as e:
+        print(e)
+        return 2
 
 
 if __name__ == "__main__":
