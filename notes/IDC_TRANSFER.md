@@ -411,7 +411,7 @@ layout**).
 
 | Field | Meaning | In impl? |
 |---|---|---|
-| `collection_name` | TCIA collection short name — always a collection, never an analysis result (an analysis result's DICOM carries the collection it points at) — **Posda** `ctp_file.project_name`, i.e. `(0013,"CTP",10)` | ✅ 2026-10-29 |
+| `collection_name` | TCIA collection short name. A collection: its own **WordPress** `collection_short_title`. An analysis result: the collection it points at, **Posda** `ctp_file.project_name`, i.e. `(0013,"CTP",10)` | ✅ 2026-12-02 |
 | `patient_id` | DICOM Patient identifier | ✅ |
 | `patient_hash` | MD5 of concatenation of study hashes, ordered by hash | ✅ |
 | `study_instance_uid` | DICOM Study instance UID | ✅ |
@@ -445,11 +445,14 @@ imaging-manifest/generate`):
   `patient_id`, `patient_hash`, `study_instance_uid`, `study_hash`,
   `series_instance_uid`, `series_hash`, `sop_instance_uid`, `instance_hash`,
   `relative_file_url`, `file_id`.
-- **`collection_name`** is per file, from `ctp_file.project_name` via a **LEFT**
-  join — an inner join would drop the file and change `dataset_hash`. A missing
-  row or blank value is emitted **empty, not refused**; the generate response
-  reports the count as `missing_collection_name` so the UI can warn before
-  queueing. See *Where `collection_name` can be empty* below.
+- **`collection_name`** for a **Collection** dataset is its WordPress
+  `collection_short_title` on every row; with no mapped page or a blank
+  title, generation is refused (422). For an **Analysis Result** it is per
+  file, from `ctp_file.project_name` via a **LEFT** join — an inner join
+  would drop the file and change `dataset_hash`. A missing row or blank value
+  is emitted **empty, not refused**; the generate response reports the count
+  as `missing_collection_name`. See *Where `collection_name` can be empty*
+  below.
 - **`relative_file_url`** is `'./imaging/' || digest`, computed in the query —
   the same path the fan-out writes to `transfer_file.file_dest_url`, without
   reading it.
@@ -1073,6 +1076,15 @@ out of contradictions the draft exposed in these notes.
   constraint, has held duplicates) is not read anywhere in `distribution.py`;
   every per-file table joined is PK on `file_id`, and the `files` CTE's
   `DISTINCT` covers a file repeated across release rows.
+
+**2026-12-02**
+- **A collection's `collection_name` is its own WordPress short title**
+  (`collection_short_title`) on every imaging-manifest row, whatever the
+  files' group 13 tags say. It's the same value the dataset manifest emits as
+  `dataset_short_name`, so the two can't disagree. An 'Analysis Result' keeps
+  the per-file `ctp_file.project_name`. The type comes from the transfer's
+  dataset (`dataset_type_name`). A collection with no mapped WordPress page,
+  or a blank short title, is refused with a 422. → *Imaging manifest*
 
 ## Action items
 
