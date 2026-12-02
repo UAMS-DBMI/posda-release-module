@@ -84,8 +84,7 @@ export default function VerifyStage() {
                 ? undefined
                 : "Mark this draft ready in Assemble first — QC samples its files";
               // No DICOM series to sample -> "Add Review" creates a non_dicom review.
-              const nonDicomOnly =
-                !!draft?.has_non_dicom && !draft?.has_dicom;
+              const nonDicomOnly = !!draft?.non_dicom_only;
               // The bar's segments carry rejected / flagged; a "(x%)" here read
               // as approved when it meant decided ("0/1 (100%)").
               const progress =
