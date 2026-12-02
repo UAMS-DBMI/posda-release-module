@@ -108,7 +108,9 @@ function publishBlockedReason(
 
 /** The dataset row's Croissant cell: is this release's file on the dataset
  *  page, and Generate to build it from the WordPress pages. Generate waits for
- *  every download page, since the file describes them. */
+ *  every download page, since the file describes them. A live release still
+ *  shows the real state -- one set live outside Publish All & Go Live may not
+ *  have its file -- but Generate waits for a correction. */
 function CroissantCell() {
   const { cycle, correction } = useCycleContext();
   const { addToast } = useToast();
@@ -116,8 +118,8 @@ function CroissantCell() {
   const releaseId = release?.dataset_release_id;
   const locked = isLocked(cycle, correction);
   const finalized = release != null && release.release_status !== "draft";
-  const croissant = useCroissantState(releaseId, finalized && !locked);
-  const pages = useWpPageStates(releaseId, finalized && !locked);
+  const croissant = useCroissantState(releaseId, finalized);
+  const pages = useWpPageStates(releaseId, finalized);
   const generate = useGenerateCroissant(releaseId);
 
   const cell = "flex min-h-8 items-center gap-2";
@@ -128,7 +130,6 @@ function CroissantCell() {
   );
 
   if (!finalized) return note("—");
-  if (locked) return note("Live");
   if (croissant.isLoading || pages.isLoading) return note("Loading…");
 
   // A page whose transfer hasn't delivered has nothing to update yet, so say
@@ -172,16 +173,18 @@ function CroissantCell() {
       ) : (
         <StatusBadge status="none" label="Not on page" variant="warning" />
       )}
-      <Button
-        size="sm"
-        variant="ghost"
-        loading={generate.isPending}
-        disabled={blocked !== null}
-        title={blocked ?? "Build the file from the WordPress pages and put it on the dataset page"}
-        onClick={handleGenerate}
-      >
-        {state?.media_id != null ? "Regenerate" : "Generate"}
-      </Button>
+      {!locked && (
+        <Button
+          size="sm"
+          variant="ghost"
+          loading={generate.isPending}
+          disabled={blocked !== null}
+          title={blocked ?? "Build the file from the WordPress pages and put it on the dataset page"}
+          onClick={handleGenerate}
+        >
+          {state?.media_id != null ? "Regenerate" : "Generate"}
+        </Button>
+      )}
       {state?.media_url && (
         <ExternalLinkButton
           size="sm"
@@ -228,9 +231,10 @@ function DestinationCell({ recordset }: { recordset: CycleRecordset }) {
 function DownloadPageCell({ recordset }: { recordset: CycleRecordset }) {
   const { cycle, correction } = useCycleContext();
   const locked = isLocked(cycle, correction);
-  // A live release's pages went live with it, so there's nothing to check or
-  // change until a correction is started.
-  const pages = useWpPageStates(cycle.dataset_release?.dataset_release_id, !locked);
+  // A live release still shows whether its pages are current, since one set
+  // live outside Publish All & Go Live may not be; changing them waits for a
+  // correction.
+  const pages = useWpPageStates(cycle.dataset_release?.dataset_release_id, true);
   const [managing, setManaging] = useState(false);
 
   const { transfer, destinationAbbr } = publicTransfer(
@@ -245,7 +249,6 @@ function DownloadPageCell({ recordset }: { recordset: CycleRecordset }) {
   );
 
   if (!destinationAbbr) return note("—");
-  if (locked) return note("Live");
   if (!transfer) {
     return (
       <div className={cell}>
@@ -269,10 +272,12 @@ function DownloadPageCell({ recordset }: { recordset: CycleRecordset }) {
       ) : (
         <StatusBadge status="none" label="Page not updated" variant="warning" />
       )}
-      <Button size="sm" variant="ghost" onClick={() => setManaging(true)}>
-        Manage
-      </Button>
-      {managing && (
+      {!locked && (
+        <Button size="sm" variant="ghost" onClick={() => setManaging(true)}>
+          Manage
+        </Button>
+      )}
+      {!locked && managing && (
         <DownloadPageModal
           recordset={recordset}
           transfer={transfer}
