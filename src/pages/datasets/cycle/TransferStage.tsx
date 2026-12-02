@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type Key } from "react";
 import ExpandableTable from "@/components/ExpandableTable";
 import RecordsetLink from "@/components/RecordsetLink";
 import TransferManageModal from "@/components/TransferManageModal";
@@ -222,7 +222,7 @@ export default function TransferStage() {
   const create = useCreateTransfer(releaseId, datasetId);
   const sync = useSyncTransferRecordsets(releaseId, datasetId);
 
-  const [expandedId, setExpandedId] = useState<number | null>(null);
+  const [expandedIds, setExpandedIds] = useState<ReadonlySet<Key>>(new Set());
   const [manageRow, setManageRow] = useState<DestinationRow | null>(null);
   const [queueRow, setQueueRow] = useState<DestinationRow | null>(null);
 
@@ -339,8 +339,8 @@ export default function TransferStage() {
         rows={rows}
         getRowKey={(r) => r.destination_id}
         expandLabel="contents"
-        expandedKey={expandedId}
-        onExpandedKeyChange={(k) => setExpandedId(k as number | null)}
+        expandedKeys={expandedIds}
+        onExpandedKeysChange={setExpandedIds}
         canExpand={(r) => r.transfer !== null}
         emptyMessage="No recordset in this release has a destination configured yet."
         renderExpanded={(r) =>

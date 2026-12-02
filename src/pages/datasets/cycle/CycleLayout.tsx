@@ -110,7 +110,12 @@ export default function CycleLayout() {
   }
 
   // Bare `/cycle` -> open where the cycle actually is, pinned to the release it
-  // resolved to. (Overview page: step 8.)
+  // resolved to. (Overview page: step 8.) A live release is finished, so it
+  // opens on its last stage: an ETL release that went live without QC would
+  // otherwise land on Verify.
+  if (activeStage === null && data?.dataset_release?.release_status === "live") {
+    return <Navigate to={stagePath(datasetId, pinnedId, "disseminate")} replace />;
+  }
   if (activeStage === null && data) {
     // Which stage is unfinished can depend on what IDC says.
     if (idc.isLoading) return <LoadingState />;
