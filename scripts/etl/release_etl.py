@@ -21,7 +21,11 @@ Phases, in order (the numbers are the original per-dataset steps):
                 don't come from a timepoint              POST /distribution/recordsets/{id}/drafts
   content    7a draft from the timepoint, file count checked  POST /distribution/recordsets/{id}/drafts
              7b pull the WP file into its draft          POST /distribution/recordsets/drafts/{id}/files/from-wp
-             7c Aspera package import                    not built yet: these datasets wait here
+             7c Aspera package import, from the link on
+                the WP download: preview, then start the
+                job (on --queue if given); later runs
+                check it and, once it ends, the file count
+                                                         POST /distribution/recordsets/drafts/{id}/files/from-aspera
   publish    9  publish each draft, QC exempt            POST /distribution/recordsets/drafts/{id}/publish
             10  mark the dataset release released        PUT  /distribution/datasets/releases/{id}
   transfers 11  record one done transfer per destination POST /distribution/datasets/releases/{id}/transfers
@@ -33,10 +37,19 @@ Phases, in order (the numbers are the original per-dataset steps):
 `status` makes no API calls: it reads the input and the state file and counts
 the datasets at each phase.
 
+structure creates each dataset inactive, so it stays out of the default
+Datasets list while the rest are recorded. `visibility --show` or `--hide` sets
+it on datasets already created, at any phase (PUT /distribution/datasets/{id});
+recordsets are left as they are.
+
 Which datasets: --dataset PAGE_ID (repeatable), --limit N (the first N in the
 input that are ready for the phase), or --all. Content can be run one source
 at a time with --source timepoint | wp_file | aspera; a dataset leaves content
-once all of its sources are done. Datasets not ready for the
+once all of its sources are done. Aspera imports run as background jobs that
+can take hours: a run starts them and returns, and re-running content --source
+aspera reports on them and finishes the ones that have ended. --queue NAME puts
+the jobs on that work queue instead of the operation's default; nothing checks
+a worker reads it. Datasets not ready for the
 phase, or already past it, are skipped and counted.
 
 Dry run by default: only GETs, then prints every call it would make. --apply
@@ -94,6 +107,8 @@ ALLOWED = [
     ("GET", r"/auth/users/me"),
     ("GET", r"/v1/distribution/lookups/(dataset-types|recordset-types|destinations)"),
     ("GET", r"/v1/distribution/datasets"),
+    ("GET", r"/v1/distribution/datasets/\d+"),
+    ("PUT", r"/v1/distribution/datasets/\d+"),
     ("GET", r"/v1/distribution/recordsets/\d+/drafts"),
     ("GET", r"/v1/manager/(collections|analysis-results|downloads)/\d+"),
     ("GET", r"/v1/manager/wp-object-map"),
@@ -105,6 +120,10 @@ ALLOWED = [
     ("POST", r"/v1/distribution/datasets/\d+/releases"),
     ("POST", r"/v1/distribution/recordsets/\d+/drafts"),
     ("POST", r"/v1/distribution/recordsets/drafts/\d+/files/from-wp"),
+    ("GET", r"/v1/distribution/recordsets/drafts/\d+/files/from-aspera/preview"),
+    ("POST", r"/v1/distribution/recordsets/drafts/\d+/files/from-aspera"),
+    ("GET", r"/v1/distribution/recordsets/drafts/\d+/import-status"),
+    ("GET", r"/v1/distribution/recordsets/drafts/\d+/summary"),
     ("POST", r"/v1/distribution/recordsets/drafts/\d+/publish"),
     ("PUT", r"/v1/distribution/datasets/releases/\d+"),
     ("POST", r"/v1/distribution/datasets/releases/\d+/transfers"),
@@ -319,9 +338,10 @@ class Run:
     """One dataset in one phase: the API, its state and a save helper."""
 
     def __init__(self, api: Api, state: State, lk: dict, rows: list[dict], wp: dict,
-                 source: str | None = None):
+                 source: str | None = None, queue: str | None = None):
         self.api, self.state, self.lk, self.rows, self.wp = api, state, lk, rows, wp
         self.source = source  # content: only this source's recordsets
+        self.queue = queue  # content: the work queue for Aspera import jobs
         self.first = rows[0]
         self.page_id = int(self.first["page_post_id"])
         self.s = state.ds(self.page_id)
@@ -349,6 +369,8 @@ def phase_structure(x: Run):
             "dataset_type_id": lk["dataset_type"][x.first["page_type"]],
             "dataset_name": x.first["dataset_name"],
             "dataset_doi": x.wp["doi"],
+            # Hidden from the default Datasets list until `visibility --show`.
+            "active": False,
         })
         x.save("dataset_id", res and res["data"]["dataset_id"])
     dataset_id = s.get("dataset_id", 0)
@@ -440,7 +462,58 @@ def phase_content(x: Run):
                              timeout=600)
             x.save("wp_file_pulled", True if res else None, rs)
         elif r["source"] == "aspera" and not rs.get("aspera_imported"):
-            print(f"      waiting: {r['recordset_name']} is an Aspera package (import not built yet)")
+            _aspera_import(x, r, rs)
+
+
+def _aspera_import(x: Run, r: dict, rs: dict):
+    """Start the package import, or check on one already started. The job runs
+    in the background; this never waits for it."""
+    name = r["recordset_name"]
+    draft = f"/v1/distribution/recordsets/drafts/{rs.get('draft_id', 0)}"
+    if "aspera_files_got" in rs:
+        raise EtlError(f"draft {rs['draft_id']} ({name}) got {rs['aspera_files_got']} files from "
+                       f"{rs['aspera_folder']}, expected {rs['aspera_expected_files']}; resolve it by hand")
+    if "aspera_invocation_id" not in rs:
+        # The preview resolves the WP download's link to a package folder.
+        pv = x.api.get(f"{draft}/files/from-aspera/preview", params={"from_wp": "true"}, timeout=600)["data"]
+        if not pv["file_count"]:
+            raise EtlError(f"{name}: package {pv['folder']} has no files")
+        print(f"      {name}: package {pv['folder']} ({pv['file_count']} files)")
+        body = {"from_wp": True, **({"queue": x.queue} if x.queue else {})}
+        res = x.api.call("POST", f"{draft}/files/from-aspera", body, timeout=600)
+        if res:
+            d = res["data"]
+            # A server without the queue field ignores it and says nothing.
+            used = d.get("queue", "the operation's default queue")
+            print(f"      {name}: import started, invocation {d['subprocess_invocation_id']} on {used}")
+            # Saved before any check: the job is running either way.
+            x.save("aspera_invocation_id", d["subprocess_invocation_id"], rs)
+            x.save("aspera_folder", d["folder"], rs)
+            x.save("aspera_expected_files", pv["file_count"], rs)
+            if x.queue and used != x.queue:
+                raise EtlError(f"{name}: asked for queue {x.queue}, the job went on {used} "
+                               "(is the server's queue support deployed?)")
+            # A different folder than the preview means the link changed in
+            # between; the count check will catch it, but say so now.
+            if d["folder"] != pv["folder"]:
+                raise EtlError(f"{name}: preview found {pv['folder']}, the import used {d['folder']}")
+        return
+    st = x.api.get(f"{draft}/import-status")["data"]
+    if st["locked"]:
+        job = st.get("job") or {}
+        mine = job.get("subprocess_invocation_id") == rs["aspera_invocation_id"]
+        print(f"      {name}: importing, invocation {job.get('subprocess_invocation_id')}"
+              f" ({job.get('status') or 'queued'})" + ("" if mine else " -- not the one this ETL started"))
+        return
+    # The job has ended. The server doesn't keep whether it failed, so the
+    # file count is the check.
+    got = x.api.get(f"{draft}/summary")["data"]["total_files"]
+    if got != rs["aspera_expected_files"]:
+        x.save("aspera_files_got", got if x.api.apply else None, rs)
+        raise EtlError(f"draft {rs['draft_id']} ({name}) has {got} files from {rs['aspera_folder']}, "
+                       f"expected {rs['aspera_expected_files']}; check invocation {rs['aspera_invocation_id']}")
+    print(f"      {name}: imported {got} files from {rs['aspera_folder']}")
+    x.flag("aspera_imported", rs)
 
 
 def phase_publish(x: Run):
@@ -519,6 +592,51 @@ PHASE_FUNCS = {
 
 # --- Commands ---
 
+def cmd_visibility(a, by_page: dict, state: State) -> int:
+    """Set `active` on datasets the ETL has created, whatever their phase.
+    Only the dataset: its recordsets are left as they are."""
+    if a.show == a.hide:
+        print("say --show or --hide")
+        return 2
+    if a.apply and a.env == "prod" and not a.confirm_prod:
+        print("--apply on prod needs --confirm-prod")
+        return 2
+    if not (a.dataset or a.limit is not None or a.all):
+        print("say which datasets: --dataset PAGE_ID, --limit N or --all")
+        return 2
+    want = bool(a.show)
+    pages = [p for p in (a.dataset or list(by_page)) if "dataset_id" in state.get(p)]
+    if a.dataset and len(pages) < len(a.dataset):
+        print(f"skipped, not created yet: {sorted(set(a.dataset) - set(pages))}")
+    if a.limit is not None:
+        pages = pages[:a.limit]
+    try:
+        target, token = load_env(a.env)
+        api = Api(target, token, a.apply)
+        me = api.get("/auth/users/me")
+        print(f"{a.env}: {target} as {me.get('username')}{'' if a.apply else ' (dry run)'}")
+        if me.get("username") != "system":
+            print("the token must resolve to the system user")
+            return 2
+        changed = 0
+        for page_id in pages:
+            did = state.get(page_id)["dataset_id"]
+            d = api.get(f"/v1/distribution/datasets/{did}")
+            d = d.get("data", d)
+            if d["active"] == want:
+                continue
+            print(f"   {d['dataset_name']} (dataset {did}): {'show' if want else 'hide'}")
+            api.call("PUT", f"/v1/distribution/datasets/{did}", {"active": want})
+            changed += 1
+    except (EtlError, requests.RequestException) as e:
+        print(f"STOPPED: {e}")
+        return 1
+    verb = "shown" if want else "hidden"
+    print(f"\n{len(pages)} dataset(s) checked; {changed} {'' if a.apply else 'would be '}{verb}, "
+          f"{len(pages) - changed} already {verb}")
+    return 0
+
+
 def cmd_status(by_page: dict, state: State, verbose: bool) -> int:
     at = Counter()
     for page_id, rows in by_page.items():
@@ -571,8 +689,8 @@ def cmd_phase(a, phase: str, by_page: dict, state: State) -> int:
     if not (a.dataset or a.limit is not None or a.all):
         print("say which datasets: --dataset PAGE_ID, --limit N or --all")
         return 2
-    if a.source and phase != "content":
-        print("--source only applies to the content phase")
+    if (a.source or a.queue) and phase != "content":
+        print("--source and --queue only apply to the content phase")
         return 2
     chosen, skipped = select(a, by_page, state, phase)
     print(f"{phase}: {len(chosen)} dataset(s) to run" +
@@ -600,7 +718,7 @@ def cmd_phase(a, phase: str, by_page: dict, state: State) -> int:
         try:
             check_lookups(lk, rows)
             wp = check_wp(api, rows)
-            PHASE_FUNCS[phase](Run(api, state, lk, rows, wp, a.source))
+            PHASE_FUNCS[phase](Run(api, state, lk, rows, wp, a.source, a.queue))
         except (EtlError, requests.RequestException) as e:
             print(f"   STOPPED: {e}")
             print(f"\n{phase}: {finished} finished before the stop")
@@ -608,7 +726,8 @@ def cmd_phase(a, phase: str, by_page: dict, state: State) -> int:
         if phase_done(phase, state.get(page_id), rows):
             finished += 1
             print(f"   {phase} done")
-        elif a.source and api.apply:
+        elif a.source and api.apply and all(
+                _content_done(_rs(state.get(page_id), r), r) for r in rows if r["source"] == a.source):
             print(f"   {a.source} done; other content still to come")
         else:
             print("   dry run: nothing written" if not api.apply else f"   {phase} not finished (see above)")
@@ -618,7 +737,7 @@ def cmd_phase(a, phase: str, by_page: dict, state: State) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("command", choices=["status"] + PHASES)
+    p.add_argument("command", choices=["status"] + PHASES + ["visibility"])
     p.add_argument("--input", required=True, type=Path, help="ETL input CSV")
     p.add_argument("--env", required=True, choices=sorted(ENV_FILES))
     p.add_argument("--state", type=Path, help="state file (default: next to the input)")
@@ -628,9 +747,12 @@ def main() -> int:
     p.add_argument("--limit", type=int, help="at most N datasets (with --all or alone)")
     p.add_argument("--source", choices=["timepoint", "wp_file", "aspera"],
                    help="content: only this source (activity timepoints, WordPress files, Aspera packages)")
+    p.add_argument("--queue", help="content: the work queue for Aspera import jobs (default: the operation's own)")
     p.add_argument("--apply", action="store_true", help="make the calls (default: dry run)")
     p.add_argument("--confirm-prod", action="store_true", help="required with --apply on prod")
     p.add_argument("-v", "--verbose", action="store_true", help="status: list every dataset")
+    p.add_argument("--show", action="store_true", help="visibility: set the datasets active")
+    p.add_argument("--hide", action="store_true", help="visibility: set the datasets inactive")
     a = p.parse_args()
 
     try:
@@ -643,6 +765,11 @@ def main() -> int:
     state = State(a.state or a.input.parent / f"release_etl_state-{a.env}.json")
     if a.command == "status":
         return cmd_status(by_page, state, a.verbose)
+    if a.command == "visibility":
+        return cmd_visibility(a, by_page, state)
+    if a.show or a.hide:
+        print("--show and --hide only apply to visibility")
+        return 2
     try:
         return cmd_phase(a, a.command, by_page, state)
     except EtlError as e:
