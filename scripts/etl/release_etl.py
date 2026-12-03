@@ -26,7 +26,9 @@ Phases, in order (the numbers are the original per-dataset steps):
                 job (on --queue if given); later runs
                 check it and, once it ends, the file count
                                                          POST /distribution/recordsets/drafts/{id}/files/from-aspera
-  publish    9  publish each draft, QC exempt            POST /distribution/recordsets/drafts/{id}/publish
+  publish    9  check each draft's file count first (as
+                verify does), then publish each, QC exempt
+                                                         POST /distribution/recordsets/drafts/{id}/publish
             10  mark the dataset release released        PUT  /distribution/datasets/releases/{id}
   transfers 11  record one done transfer per destination POST /distribution/datasets/releases/{id}/transfers
             11b the manifest pull: each download's current
@@ -37,10 +39,11 @@ Phases, in order (the numbers are the original per-dataset steps):
 `status` makes no API calls: it reads the input and the state file and counts
 the datasets at each phase.
 
-`verify` only reads: for each published recordset it compares the release's
-file count with its draft's, and both with the expected count (the input's
-expected_files for a timepoint, the package's count for Aspera, 1 for a WP
-file, 0 for empty). It prints the mismatches and a tally.
+`verify` only reads: for each recordset with a draft it compares the draft's
+file count with the expected count (the input's expected_files for a
+timepoint, the package's count for Aspera, 1 for a WP file, 0 for empty), and
+once published, the release's count too. It prints the mismatches and a
+tally.
 
 structure creates each dataset inactive, so it stays out of the default
 Datasets list while the rest are recorded. `visibility --show` or `--hide` sets
@@ -523,6 +526,19 @@ def _aspera_import(x: Run, r: dict, rs: dict):
 
 
 def phase_publish(x: Run):
+    # Count every draft still to publish before publishing any of them: a
+    # draft can be fixed, a published release can't.
+    bad = []
+    for r in x.rows:
+        rs = x.rs(r)
+        if "recordset_release_id" in rs:
+            continue
+        got = x.api.get(f"/v1/distribution/recordsets/drafts/{rs.get('draft_id', 0)}/summary")["data"]["total_files"]
+        exp = _expected(r, rs)
+        if exp is not None and got != exp:
+            bad.append(f"{r['recordset_name']} (draft {rs.get('draft_id')}) has {got}, expected {exp}")
+    if bad:
+        raise EtlError("file counts off, nothing published: " + "; ".join(bad))
     for r in x.rows:
         rs = x.rs(r)
         if "recordset_release_id" not in rs:
@@ -652,14 +668,15 @@ def _expected(r: dict, rs: dict):
 
 
 def cmd_verify(a, by_page: dict, state: State) -> int:
-    """Read-only: published file counts against the draft and the expected count."""
+    """Read-only: draft file counts against the expected count, and once
+    published, the release's against both."""
     if not (a.dataset or a.limit is not None or a.all):
         print("say which datasets: --dataset PAGE_ID, --limit N or --all")
         return 2
     pages = [p for p in (a.dataset or list(by_page))
-             if any(rs.get("recordset_release_id") for rs in state.get(p)["recordsets"].values())]
+             if any(rs.get("draft_id") for rs in state.get(p)["recordsets"].values())]
     if a.dataset and len(pages) < len(a.dataset):
-        print(f"skipped, nothing published yet: {sorted(set(a.dataset) - set(pages))}")
+        print(f"skipped, no drafts yet: {sorted(set(a.dataset) - set(pages))}")
     if a.limit is not None:
         pages = pages[:a.limit]
     tally = Counter()
@@ -669,23 +686,28 @@ def cmd_verify(a, by_page: dict, state: State) -> int:
         me = api.get("/auth/users/me")
         print(f"{a.env}: {target} as {me.get('username')} (read only)")
         base = "/v1/distribution/recordsets"
-        for page_id in pages:
+        for n, page_id in enumerate(pages, 1):
             s = state.get(page_id)
+            print(f"   [{n}/{len(pages)}] {by_page[page_id][0]['dataset_name']} (page {page_id})", flush=True)
             for r in by_page[page_id]:
                 rs = _rs(s, r)
-                if not rs.get("recordset_release_id"):
-                    tally["not published"] += 1
+                if not rs.get("draft_id"):
+                    tally["no draft yet"] += 1
                     continue
-                rel = api.get(f"{base}/releases/{rs['recordset_release_id']}/summary")["data"]["total_files"]
                 dft = api.get(f"{base}/drafts/{rs['draft_id']}/summary")["data"]["total_files"]
                 exp = _expected(r, rs)
-                if rel == dft and (exp is None or rel == exp):
-                    tally["ok"] += 1
+                rrid = rs.get("recordset_release_id")
+                rel = rrid and api.get(f"{base}/releases/{rrid}/summary")["data"]["total_files"]
+                if exp is None and not rrid:
+                    tally["draft, nothing to compare yet"] += 1  # Aspera, not imported
+                    continue
+                if (exp is None or dft == exp) and (not rrid or rel == dft):
+                    tally["ok, published" if rrid else "ok, draft"] += 1
                     continue
                 tally["mismatch"] += 1
-                print(f"   {r['dataset_name']} / {r['recordset_name']} (page {page_id}, {r['source']}): "
-                      f"release {rs['recordset_release_id']} has {rel}, draft {rs['draft_id']} has {dft}, "
-                      f"expected {'?' if exp is None else exp}")
+                where = f"release {rrid} has {rel}, " if rrid else "not published, "
+                print(f"      {r['recordset_name']} ({r['source']}): "
+                      f"{where}draft {rs['draft_id']} has {dft}, expected {'?' if exp is None else exp}")
     except (EtlError, requests.RequestException) as e:
         print(f"STOPPED: {e}")
         return 1
