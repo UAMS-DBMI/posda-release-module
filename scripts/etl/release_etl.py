@@ -37,6 +37,11 @@ Phases, in order (the numbers are the original per-dataset steps):
 `status` makes no API calls: it reads the input and the state file and counts
 the datasets at each phase.
 
+`verify` only reads: for each published recordset it compares the release's
+file count with its draft's, and both with the expected count (the input's
+expected_files for a timepoint, the package's count for Aspera, 1 for a WP
+file, 0 for empty). It prints the mismatches and a tally.
+
 structure creates each dataset inactive, so it stays out of the default
 Datasets list while the rest are recorded. `visibility --show` or `--hide` sets
 it on datasets already created, at any phase (PUT /distribution/datasets/{id});
@@ -125,6 +130,7 @@ ALLOWED = [
     ("GET", r"/v1/distribution/recordsets/drafts/\d+/import-status"),
     ("GET", r"/v1/distribution/recordsets/drafts/\d+/summary"),
     ("POST", r"/v1/distribution/recordsets/drafts/\d+/publish"),
+    ("GET", r"/v1/distribution/recordsets/releases/\d+/summary"),
     ("PUT", r"/v1/distribution/datasets/releases/\d+"),
     ("POST", r"/v1/distribution/datasets/releases/\d+/transfers"),
     ("POST", r"/v1/distribution/transfers/\d+/recordsets/\d+/download-file/from-wp"),
@@ -637,6 +643,56 @@ def cmd_visibility(a, by_page: dict, state: State) -> int:
     return 0
 
 
+def _expected(r: dict, rs: dict):
+    if r["source"] == "timepoint":
+        return int(r["expected_files"])
+    if r["source"] == "aspera":
+        return rs.get("aspera_expected_files")
+    return 1 if r["source"] == "wp_file" else 0
+
+
+def cmd_verify(a, by_page: dict, state: State) -> int:
+    """Read-only: published file counts against the draft and the expected count."""
+    if not (a.dataset or a.limit is not None or a.all):
+        print("say which datasets: --dataset PAGE_ID, --limit N or --all")
+        return 2
+    pages = [p for p in (a.dataset or list(by_page))
+             if any(rs.get("recordset_release_id") for rs in state.get(p)["recordsets"].values())]
+    if a.dataset and len(pages) < len(a.dataset):
+        print(f"skipped, nothing published yet: {sorted(set(a.dataset) - set(pages))}")
+    if a.limit is not None:
+        pages = pages[:a.limit]
+    tally = Counter()
+    try:
+        target, token = load_env(a.env)
+        api = Api(target, token, False)
+        me = api.get("/auth/users/me")
+        print(f"{a.env}: {target} as {me.get('username')} (read only)")
+        base = "/v1/distribution/recordsets"
+        for page_id in pages:
+            s = state.get(page_id)
+            for r in by_page[page_id]:
+                rs = _rs(s, r)
+                if not rs.get("recordset_release_id"):
+                    tally["not published"] += 1
+                    continue
+                rel = api.get(f"{base}/releases/{rs['recordset_release_id']}/summary")["data"]["total_files"]
+                dft = api.get(f"{base}/drafts/{rs['draft_id']}/summary")["data"]["total_files"]
+                exp = _expected(r, rs)
+                if rel == dft and (exp is None or rel == exp):
+                    tally["ok"] += 1
+                    continue
+                tally["mismatch"] += 1
+                print(f"   {r['dataset_name']} / {r['recordset_name']} (page {page_id}, {r['source']}): "
+                      f"release {rs['recordset_release_id']} has {rel}, draft {rs['draft_id']} has {dft}, "
+                      f"expected {'?' if exp is None else exp}")
+    except (EtlError, requests.RequestException) as e:
+        print(f"STOPPED: {e}")
+        return 1
+    print(f"\n{len(pages)} dataset(s) checked: {dict(tally)}")
+    return 1 if tally["mismatch"] else 0
+
+
 def cmd_status(by_page: dict, state: State, verbose: bool) -> int:
     at = Counter()
     for page_id, rows in by_page.items():
@@ -737,7 +793,7 @@ def cmd_phase(a, phase: str, by_page: dict, state: State) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("command", choices=["status"] + PHASES + ["visibility"])
+    p.add_argument("command", choices=["status"] + PHASES + ["visibility", "verify"])
     p.add_argument("--input", required=True, type=Path, help="ETL input CSV")
     p.add_argument("--env", required=True, choices=sorted(ENV_FILES))
     p.add_argument("--state", type=Path, help="state file (default: next to the input)")
@@ -770,6 +826,8 @@ def main() -> int:
     if a.show or a.hide:
         print("--show and --hide only apply to visibility")
         return 2
+    if a.command == "verify":
+        return cmd_verify(a, by_page, state)
     try:
         return cmd_phase(a, a.command, by_page, state)
     except EtlError as e:
