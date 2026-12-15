@@ -22,9 +22,10 @@ Phases, in order (the numbers are the original per-dataset steps):
   content    7a draft from the timepoint, file count checked  POST /distribution/recordsets/{id}/drafts
              7b pull the WP file into its draft          POST /distribution/recordsets/drafts/{id}/files/from-wp
              7c Aspera package import, from the link on
-                the WP download: preview, then start the
-                job (on --queue if given); later runs
-                check it and, once it ends, the file count
+                the WP download: start the job (on --queue
+                if given); later runs check it and, once it
+                ends, the draft's file count against the
+                job's count of the package
                                                          POST /distribution/recordsets/drafts/{id}/files/from-aspera
   publish    9  check each draft's file count first (as
                 verify does), then publish each, QC exempt
@@ -85,7 +86,8 @@ Resumable: each created id is saved to the state file (--state, default
 release_etl_state-<env>.json beside the input, so a rebuilt input keeps it)
 as soon as it exists, and a re-run continues from there. A dataset with no saved state is refused if Posda already has a
 dataset with its name or a link to its page or downloads. A failure stops
-the run.
+the run, except with --source aspera, where the other datasets carry on and
+the failed ones are listed at the end.
 """
 
 import argparse
@@ -128,7 +130,6 @@ ALLOWED = [
     ("POST", r"/v1/distribution/datasets/\d+/releases"),
     ("POST", r"/v1/distribution/recordsets/\d+/drafts"),
     ("POST", r"/v1/distribution/recordsets/drafts/\d+/files/from-wp"),
-    ("GET", r"/v1/distribution/recordsets/drafts/\d+/files/from-aspera/preview"),
     ("POST", r"/v1/distribution/recordsets/drafts/\d+/files/from-aspera"),
     ("GET", r"/v1/distribution/recordsets/drafts/\d+/import-status"),
     ("GET", r"/v1/distribution/recordsets/drafts/\d+/summary"),
@@ -142,6 +143,10 @@ ALLOWED = [
 
 class EtlError(RuntimeError):
     pass
+
+
+class StopRun(EtlError):
+    """Stops the run even where one dataset's failure wouldn't."""
 
 
 class Api:
@@ -483,29 +488,22 @@ def _aspera_import(x: Run, r: dict, rs: dict):
         raise EtlError(f"draft {rs['draft_id']} ({name}) got {rs['aspera_files_got']} files from "
                        f"{rs['aspera_folder']}, expected {rs['aspera_expected_files']}; resolve it by hand")
     if "aspera_invocation_id" not in rs:
-        # The preview resolves the WP download's link to a package folder.
-        pv = x.api.get(f"{draft}/files/from-aspera/preview", params={"from_wp": "true"}, timeout=600)["data"]
-        if not pv["file_count"]:
-            raise EtlError(f"{name}: package {pv['folder']} has no files")
-        print(f"      {name}: package {pv['folder']} ({pv['file_count']} files)")
+        # No preview first: it lists the whole package inside the request, which
+        # times out on a large one. The job counts the files itself.
         body = {"from_wp": True, **({"queue": x.queue} if x.queue else {})}
         res = x.api.call("POST", f"{draft}/files/from-aspera", body, timeout=600)
         if res:
             d = res["data"]
             # A server without the queue field ignores it and says nothing.
             used = d.get("queue", "the operation's default queue")
-            print(f"      {name}: import started, invocation {d['subprocess_invocation_id']} on {used}")
+            print(f"      {name}: import started, invocation {d['subprocess_invocation_id']} on {used}, "
+                  f"from {d['folder']}")
             # Saved before any check: the job is running either way.
             x.save("aspera_invocation_id", d["subprocess_invocation_id"], rs)
             x.save("aspera_folder", d["folder"], rs)
-            x.save("aspera_expected_files", pv["file_count"], rs)
             if x.queue and used != x.queue:
-                raise EtlError(f"{name}: asked for queue {x.queue}, the job went on {used} "
-                               "(is the server's queue support deployed?)")
-            # A different folder than the preview means the link changed in
-            # between; the count check will catch it, but say so now.
-            if d["folder"] != pv["folder"]:
-                raise EtlError(f"{name}: preview found {pv['folder']}, the import used {d['folder']}")
+                raise StopRun(f"{name}: asked for queue {x.queue}, the job went on {used} "
+                              "(is the server's queue support deployed?)")
         return
     st = x.api.get(f"{draft}/import-status")["data"]
     if st["locked"]:
@@ -515,12 +513,25 @@ def _aspera_import(x: Run, r: dict, rs: dict):
               f" ({job.get('status') or 'queued'})" + ("" if mine else " -- not the one this ETL started"))
         return
     # The job has ended. The server doesn't keep whether it failed, so the
-    # file count is the check.
+    # check is the draft's file count against the job's own count of the package.
     got = x.api.get(f"{draft}/summary")["data"]["total_files"]
-    if got != rs["aspera_expected_files"]:
+    expected = rs.get("aspera_expected_files")  # saved at the start by earlier versions
+    if expected is None:
+        if "last_import" not in st:
+            print(f"      {name}: ended with {got} files, not confirmed: "
+                  "this server's import-status doesn't give the job's count yet")
+            return
+        event = st["last_import"] or {}
+        expected = event.get("import_expected_count")
+        if not expected or Path(event.get("import_origin") or "").name != rs["aspera_folder"]:
+            raise EtlError(f"{name}: the job ended before importing anything from {rs['aspera_folder']} "
+                           f"(a missing stub target, or an empty package); "
+                           f"check invocation {rs['aspera_invocation_id']}")
+        x.save("aspera_expected_files", expected if x.api.apply else None, rs)
+    if got != expected:
         x.save("aspera_files_got", got if x.api.apply else None, rs)
         raise EtlError(f"draft {rs['draft_id']} ({name}) has {got} files from {rs['aspera_folder']}, "
-                       f"expected {rs['aspera_expected_files']}; check invocation {rs['aspera_invocation_id']}")
+                       f"expected {expected}; check invocation {rs['aspera_invocation_id']}")
     print(f"      {name}: imported {got} files from {rs['aspera_folder']}")
     x.flag("aspera_imported", rs)
 
@@ -790,6 +801,7 @@ def cmd_phase(a, phase: str, by_page: dict, state: State) -> int:
         return 1
 
     finished = 0
+    failed = []
     for page_id in chosen:
         rows = by_page[page_id]
         print(f"\n== {rows[0]['dataset_name']} v{rows[0]['version_number']} (WP page {page_id}, {len(rows)} recordsets)")
@@ -798,8 +810,16 @@ def cmd_phase(a, phase: str, by_page: dict, state: State) -> int:
             wp = check_wp(api, rows)
             PHASE_FUNCS[phase](Run(api, state, lk, rows, wp, a.source, a.queue))
         except (EtlError, requests.RequestException) as e:
+            # One Aspera package's trouble shouldn't hold up the others; losing
+            # the server, or the wrong queue, should.
+            if a.source == "aspera" and isinstance(e, EtlError) and not isinstance(e, StopRun):
+                print(f"   FAILED: {e}")
+                failed.append(f"{rows[0]['dataset_name']} ({page_id})")
+                continue
             print(f"   STOPPED: {e}")
             print(f"\n{phase}: {finished} finished before the stop")
+            if failed:
+                print(f"failed: {', '.join(failed)}")
             return 1
         if phase_done(phase, state.get(page_id), rows):
             finished += 1
@@ -810,7 +830,9 @@ def cmd_phase(a, phase: str, by_page: dict, state: State) -> int:
         else:
             print("   dry run: nothing written" if not api.apply else f"   {phase} not finished (see above)")
     print(f"\n{phase}: {finished} of {len(chosen)} finished")
-    return 0
+    if failed:
+        print(f"{len(failed)} failed: {', '.join(failed)}")
+    return 1 if failed else 0
 
 
 def main() -> int:
