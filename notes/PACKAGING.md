@@ -47,6 +47,13 @@ name is a contract. So a package is not always one per recordset release:
 | per recordset release | single file / zip / tar / tar.gz | WordPress, ROSS, AWS |
 | per recordset release | Aspera package | Faspex |
 
+**Packaging can be layered** *(2026-12-15)*. Some existing Aspera packages hold
+a zip rather than loose files (BraTS-TCGA-GBM, BraTS-TCGA-LGG,
+Prostate-MRI-US-Biopsy's overlays and STL files, MRI-DIR), and someone may want
+to send one that way again. So a recordset's packaging is not always one
+format: zip the files, then put the zip in an Aspera package. See *Open
+questions — packaging*, 7.
+
 CRDC's open question *"What is a `transfer_file` row for CRDC?"*
 (CRDC_TRANSFER.md) is this same question seen from one destination: a series
 zip is a package that doesn't exist in Posda until it is built. CRDC also
@@ -169,6 +176,26 @@ the ROSS and AWS destinations. Dated migration + DbSchema resync.
    destination that takes packaged or unpackaged files. Their settings
    (bucket, prefix, credentials) and transport are not designed yet. rclone
    is already in the Posda image.
+7. **Layered packaging: how to record it** *(2026-12-15)*. A zip inside an
+   Aspera package has to be possible (see *The idea*), and one
+   `package_type_id` per recordset destination can't say it. Options:
+   - **A combined type**, e.g. `aspera_zip`, beside `aspera`. No change to the
+     planned tables, and it matches how `zip_series` already folds grouping
+     into the type. Fine while this is the only combination.
+   - **Ordered layers**, e.g. a child table of `recordset_destination` with a
+     position and a `package_type_id`. Covers any combination, at the cost of
+     another table.
+
+   Either way the outgoing records need both layers: the zip (its `file_id`
+   and members) and the Aspera package that holds it (its link).
+8. **Zips already inside existing packages: unpack or leave?** *(2026-12-15)*.
+   Leaning towards leaving them whole. The Aspera ones are imported in place,
+   so they take no extra space, while unpacked members would have to be copied
+   into Posda. It would only matter for a new version of one of these
+   datasets, which is unlikely for most. The catch is that the draft then
+   holds one file, so file counts don't match WordPress's and members can't be
+   diffed. This is an exception to decision 1 (*a release is made of the
+   members*); Unpack stays available for a dataset that needs it.
 
 ### ✅ "Aspera package" draft source — decided 2026-11-29
 
@@ -414,6 +441,13 @@ import event's members under the same names, the original archive (its
 `file_id`) or Faspex link goes out as-is, without rebuilding or
 re-uploading. Otherwise compare against the previous release's
 `transfer_package`.
+
+⚠ **"Exactly" is too strict** *(2026-12-15)*. The Aspera import now leaves out
+`.sums`, `desktop.ini` and `.DS_Store` (`posda/faspex.py`), and MRI-DIR's draft
+drops a second copy of its zip, so those releases hold fewer files than their
+package. Proposed: reuse the package when every release file is in it, under
+the same name and unchanged, and anything extra in the package is a skipped
+file or a duplicate. A data file removed on purpose must still force a rebuild.
 
 ⚠ **Schema change**: 4 provenance columns, 2 new tables, and a packaging
 setting on `recordset_destination`. Dated migration + DbSchema resync.
