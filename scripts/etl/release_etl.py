@@ -87,7 +87,8 @@ release_etl_state-<env>.json beside the input, so a rebuilt input keeps it)
 as soon as it exists, and a re-run continues from there. A dataset with no saved state is refused if Posda already has a
 dataset with its name or a link to its page or downloads. A failure stops
 the run, except with --source aspera, where the other datasets carry on and
-the failed ones are listed at the end.
+the failed ones are listed at the end; a timeout counts as that dataset's
+failure there, while losing the server still stops the run.
 """
 
 import argparse
@@ -810,10 +811,15 @@ def cmd_phase(a, phase: str, by_page: dict, state: State) -> int:
             wp = check_wp(api, rows)
             PHASE_FUNCS[phase](Run(api, state, lk, rows, wp, a.source, a.queue))
         except (EtlError, requests.RequestException) as e:
-            # One Aspera package's trouble shouldn't hold up the others; losing
-            # the server, or the wrong queue, should.
-            if a.source == "aspera" and isinstance(e, EtlError) and not isinstance(e, StopRun):
-                print(f"   FAILED: {e}")
+            # One Aspera package's trouble shouldn't hold up the others, nor
+            # should a slow reply while the imports keep the server busy;
+            # losing the server, or the wrong queue, should.
+            timed_out = isinstance(e, requests.Timeout)
+            if a.source == "aspera" and (timed_out or (
+                    isinstance(e, EtlError) and not isinstance(e, StopRun))):
+                print(f"   FAILED: {e}" + (
+                    " (timed out; if this was a start, its job may be running "
+                    "unrecorded, and the next run is refused as DRAFT_LOCKED)" if timed_out else ""))
                 failed.append(f"{rows[0]['dataset_name']} ({page_id})")
                 continue
             print(f"   STOPPED: {e}")
