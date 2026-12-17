@@ -514,6 +514,109 @@ neither the count above nor an emptiness check catches it, and it would ship as
 reads the same file correctly. Reproduced with pydicom 3.0.2 against
 `origin/master`'s ingest; implicit-VR files are unaffected.
 
+### Checked against IDC's published data (2026-12-17)
+
+Posda's live releases were compared with what IDC already serves, to confirm
+our hashes and find datasets whose files differ. Pick up here when working on
+confirming counts.
+
+**IDC's side.** IDC publishes per-instance metadata in BigQuery as
+`bigquery-public-data.idc_current.dicom_all` (one dataset per release:
+`idc_v1`, `idc_v2`, …). It has `instance_hash`, `series_hash`, `study_hash`,
+`patient_hash`, `collection_hash`, `Source_DOI`, `Versioned_Source_DOI`,
+`analysis_result_id` (set only for third-party analysis results), and
+`*_init_idc_version` / `*_revised_idc_version` at each level. Its hashes are
+built the way ours are: the MD5 of each file, then each level is the MD5 of its
+children's hashes, sorted and joined (IDC's `etl_flow` repo,
+`ingestion/utilities/m2m_gen_hashes_sql.py`). Above the series, IDC's hashes
+include everything it holds for that patient, analysis results with their own
+DOIs included, so study, patient and collection hashes can differ from ours even
+when the files match. Series hashes are the fair comparison.
+
+**How to run it.** The data is public, but a query must run under a Google
+Cloud project of your own. Don't use `idc-dev-etl` or the MIDI project; a free
+BigQuery sandbox project works. Match by DOI (`lower(Source_DOI)` =
+`lower(dataset.dataset_doi)`) rather than `collection_id`, so analysis results
+with their own DOIs stay out.
+
+The quick test is one fingerprint per dataset: the MD5 of its sorted series
+hashes, computed from each side.
+
+BigQuery:
+
+```sql
+with s as (
+  select distinct lower(Source_DOI) as doi, SeriesInstanceUID, series_hash
+  from `bigquery-public-data.idc_current.dicom_all`
+  where lower(Source_DOI) in ('10.7937/k9/tcia.2016.f7ppnpnu')  -- DOIs to check
+)
+select doi, count(*) as series,
+       to_hex(md5(string_agg(series_hash, '' order by series_hash))) as fingerprint
+from s group by doi order by doi;
+```
+
+Posda (same series-hash rule as `generate_idc_imaging_manifest`):
+
+```sql
+with files as (
+  select distinct drr.dataset_release_id, f.file_id, f.digest, fs.series_instance_uid
+  from dataset_release_recordset drr
+  join recordset_release_file rrf on rrf.recordset_release_id = drr.recordset_release_id
+  join file f                     on f.file_id = rrf.file_id and f.is_dicom_file is true
+  join file_series fs             on fs.file_id = f.file_id
+  where drr.dataset_release_id in (233)  -- dataset releases to check
+),
+s as (
+  select dataset_release_id, series_instance_uid,
+         md5(string_agg(digest, '' order by digest)) as series_hash
+  from files group by 1, 2
+)
+select lower(d.dataset_doi) as doi, d.dataset_name, count(*) as series,
+       md5(string_agg(s.series_hash, '' order by s.series_hash)) as fingerprint
+from s
+join dataset_release dr on dr.dataset_release_id = s.dataset_release_id
+join dataset d          on d.dataset_id = dr.dataset_id
+group by 1, 2 order by 1;
+```
+
+Equal fingerprints mean every file in the dataset is byte-identical on both
+sides. For a mismatch, list per series on both sides (patient, series UID, file
+count, series hash) and compare the rows.
+
+**Results.** Run on production against the 25 smallest live datasets with
+DICOM files (500–20,000 files):
+
+| Result | Datasets |
+|---|---|
+| **Fingerprints match** (15 datasets, 5,354 series, 28,276 files) | CPTAC-PDA-, CPTAC-UCEC-, CPTAC-CCRCC-Tumor-Annotations; MIDRC-RICORD-1C; QIBA-VolCT-1B; TCGA-READ; TCGA-THCA; B-mode-and-CEUS-Liver; PDMR-997537-175-T, PDMR-BL0293-F563, PDMR-833975-119-R; RIDER PHANTOM PET-CT; RIDER Breast MRI; CC-Radiomics-Phantom; QIN PET Phantom |
+| **File counts differ** | Prostate-3T (Posda 1,161, IDC 1,258); DICOM-SR-Breast-Clinical (Posda 2,490, IDC 1,292 across four collections) |
+| **Not in IDC under the dataset's DOI** | AHEP0731-, CPTAC-HNSCC-, ACRIN 6685-, ARAR0331-, A091105-, AREN0532-Tumor-Annotations; DICOM-Glioma-SEG; NRG-1308 |
+
+Every dataset whose file count matched also matched on hashes, so the
+series-hash method agrees with IDC's.
+
+**Prostate-3T is missing five patients.** Its 59 other series match on count and
+hash. Posda's release has none of `Prostate3T-03-0001` to `-0005` (one series
+each, 97 files), and Posda has no `file_series` rows for those five series UIDs,
+so they were never imported. They are original TCIA data, not a third-party
+addition: IDC lists them under the collection's own DOI, with no
+`analysis_result_id`, MR, added in IDC v2 like the rest, and TCIA's page gives
+64 patients and 1,258 images, matching IDC. The release also holds two non-DICOM
+files with no series. Until the five are imported, the release is incomplete,
+and its imaging manifest would leave them out.
+
+**Still open:**
+- Import the five Prostate3T-03 patients; check NBIA first for where they are.
+- Compare DICOM-SR-Breast-Clinical series by series.
+- Older versions can't be compared yet: Posda holds only each dataset's current
+  release (from the release ETL). B-mode-and-CEUS-Liver is a candidate once
+  older releases exist, since IDC's copy changed between v5 and v9.
+- Study, patient and dataset hashes, and an actual generated
+  `imaging_manifest.csv`, were not compared.
+- Extend the check to every live dataset, not only the small ones.
+- RIDER Lung CT, the first candidate, isn't in Posda. IDC holds it as 63 series
+  from v2 plus 873 series added in v19.
+
 ---
 
 ## 📄 **CLINICAL MANIFEST**
